@@ -1,0 +1,10 @@
+# Session restore (set up as for restore-caret.txt), then the user scrolls
+# to the top while GTK still lays out the lines above the caret: the view
+# stays where the user put it and is not pulled back to the caret.
+wait 400
+scroll 0
+caret-visible no
+wait 3000
+idle
+caret-visible no
+quit

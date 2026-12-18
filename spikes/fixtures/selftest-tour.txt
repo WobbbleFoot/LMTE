@@ -1,0 +1,91 @@
+# A tour of LMTE for ci/hyprland-selftest.sh (@FIXTURES@ is a fresh copy of
+# this folder). Screenshots: tour-*.png. Expected: "done failures=0", and
+# opened.txt lists exactly the seven safe links, none of the hostile ones.
+open @FIXTURES@/agent-plan.md
+wait 1500
+caret end
+idle
+scroll 0
+mark tour-light-top
+scroll "## Tasks"
+mark tour-light-tasks
+scroll "The shim, in Rust"
+mark tour-light-code
+scroll "## Measurements"
+mark tour-light-tables
+# Markers reveal dimmed at the caret.
+caret "billing service**"+3
+idle
+tags "**billing"
+scroll 0
+mark tour-light-reveal
+# Task boxes flip the source; undo restores it.
+caret end
+scroll "## Tasks"
+click-task "[ ] Backfill"
+expect-contains - [x] Backfill
+key <Control>z
+expect-contains - [ ] Backfill
+# Safe links reach the opener; hostile ones never do.
+scroll "## Links"
+hover "[the runbook]"+1
+click-link "[the runbook]"+1
+click-link "status.example.com"
+click-link "grafana.example.com"
+click-link "www.example.org"
+click-link "ops@example.com"
+click-link "mail the owner"
+click-link "the ADR"
+click-link "[run]"+1
+click-link "[data]"+1
+click-link "[file]"+1
+click-link "[script]"+1
+click-link "[desktop]"+1
+click-link "[ssh]"+1
+click-link "[attach]"+1
+click-link "[network path]"+1
+click-link "[drive]"+1
+click-link "[query]"+1
+click-link "[userinfo]"+1
+click-link "[mixed case]"+1
+hover "[userinfo]"+1
+# A relative link opens a tab.
+click-link "[reporting plan]"+1
+wait 1000
+mode
+tab 0
+# Typing renders as you type.
+caret end
+type \n## Typed heading with **bold**\n\n- [ ] typed task\n
+wait 400
+idle
+mark tour-light-typed
+# Syntax view, zoom, dark theme.
+toggle-view
+idle
+scroll 0
+mark tour-light-syntax
+toggle-view
+zoom-in
+zoom-in
+status
+zoom-reset
+theme dark
+idle
+scroll 0
+mark tour-dark-top
+scroll "## Tasks"
+mark tour-dark-tasks
+settings show
+mark tour-dark-settings
+settings hide
+theme light
+# Byte-exact save: the CRLF file keeps every \r\n.
+open @FIXTURES@/crlf.md
+status
+caret end
+key Return
+type added in a CRLF file
+save
+status
+quit

@@ -1,0 +1,19 @@
+[package]
+name = "lmte-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+gtk4.workspace = true
+sourceview5.workspace = true
+glib.workspace = true
+pango.workspace = true
+lmte-model.workspace = true
+lmte-md.workspace = true
+lmte-links.workspace = true

@@ -1,0 +1,8 @@
+# Only refused command-line files (run with the argument
+# file://otherhost/notes.md): LMTE opens a window with an Untitled tab and the
+# message, instead of exiting without a window.
+wait 500
+toplevels
+tabs
+respond Close
+quit

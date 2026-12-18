@@ -1,0 +1,64 @@
+# Pictures of agent-style Markdown for renderer and scale comparisons
+# (ci/render-compare.sh runs this at each SCALE with each RENDERER). Every
+# `png` renders the window with its own GSK renderer at the monitor's scale.
+display
+open @FIXTURES@/agent-plan.md
+wait 1500
+idle
+# Top: headings, emphasis, inline code; the caret inside **billing service**
+# shows its markers dimmed.
+caret "billing service**"+3
+idle
+scroll 0
+idle
+wait 400
+scroll 0
+idle
+png @OUT@/top.png
+# Tables (aligned columns).
+scroll "#### Owners"
+idle
+wait 400
+scroll "#### Owners"
+idle
+png @OUT@/table.png
+# Task boxes and nested lists.
+scroll "## Tasks"
+idle
+wait 400
+scroll "## Tasks"
+idle
+png @OUT@/tasks.png
+# Quotes and the five callouts.
+scroll "## Risks"
+idle
+wait 400
+scroll "## Risks"
+idle
+png @OUT@/callouts.png
+# Code blocks with highlighting.
+scroll "The shim, in Rust"
+idle
+wait 400
+scroll "The shim, in Rust"
+idle
+png @OUT@/code.png
+# The tab strip with more tabs than fit (overflow arrows).
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+new-tab
+tab 0
+png @OUT@/tabs.png
+display
+quit

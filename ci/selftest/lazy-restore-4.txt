@@ -1,0 +1,11 @@
+# Lazy session restore, step 4 of 4 (KEEP_ENV=1, same OUT): the active tab
+# has a very long line, so the question comes at start-up, before its text is
+# loaded.
+wait 300
+toplevels
+tabs
+respond Open anyway
+wait 300
+tabs
+mode
+quit

@@ -1,0 +1,11 @@
+# Menus built after the first frame and dropdowns on first open (start-up
+# work moved off the first frame). Expected: before the first idle the
+# dropdowns have no model; after it the menu bar's menus have their items;
+# opening a dropdown builds its popover.
+menus heading
+wait 500
+menus heading
+menus heading open
+menus list
+menus list open
+quit

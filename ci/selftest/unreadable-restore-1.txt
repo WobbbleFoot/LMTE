@@ -1,0 +1,14 @@
+# A restored tab whose text cannot be read is never saved, step 1 of 2
+# (review finding, 2026-12-18). Builds a session of two tabs: 0 victim.md
+# with unsaved text (a draft), 1 agent-plan.md (active). Before step 2, with
+# KEEP_ENV=1 and the same OUT, the caller removes the draft
+# (OUT/env/state/lmte-test/drafts/*.md) and replaces OUT/victim.md with a
+# file LMTE cannot open (1,000,001 lines), as a crash between the session
+# write and the draft write, plus an outside change, would leave them.
+new-tab
+type # Victim\n\nsaved text\n
+save-as @OUT@/victim.md
+type unsaved text\n
+open @FIXTURES@/agent-plan.md
+tabs
+quit

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- LMTE app icon (DESIGN.md "Icon"): a white page with a folded top-right
+     corner, an ink-blue header band, a bold # above three grey text lines. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>LMTE</title>
+  <!-- Page -->
+  <path d="M30 10 H82 L106 34 V114 Q106 118 102 118 H30 Q26 118 26 114 V14 Q26 10 30 10 Z"
+        fill="#FFFFFF" stroke="#8C8C86" stroke-width="2" stroke-linejoin="round"/>
+  <!-- Header band along the top edge, ending at the fold -->
+  <path d="M30 11 H81 V19 H27 V14 Q27 11 30 11 Z" fill="#1D5FA8"/>
+  <!-- Folded corner -->
+  <path d="M82 10 V30 Q82 34 86 34 H106 Z"
+        fill="#E8E8E5" stroke="#8C8C86" stroke-width="2" stroke-linejoin="round"/>
+  <!-- Bold # -->
+  <g stroke="#1B1B1A" stroke-width="7" stroke-linecap="butt">
+    <line x1="58" y1="34" x2="53" y2="72"/>
+    <line x1="76" y1="34" x2="71" y2="72"/>
+    <line x1="44" y1="46" x2="86" y2="46"/>
+    <line x1="42" y1="60" x2="84" y2="60"/>
+  </g>
+  <!-- Three text lines -->
+  <g stroke="#8C8C86" stroke-width="5" stroke-linecap="round">
+    <line x1="40" y1="86" x2="92" y2="86"/>
+    <line x1="40" y1="97" x2="92" y2="97"/>
+    <line x1="40" y1="108" x2="74" y2="108"/>
+  </g>
+</svg>

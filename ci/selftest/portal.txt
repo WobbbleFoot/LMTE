@@ -1,0 +1,13 @@
+# Links inside Flatpak go to the OpenURI portal (owner decision 2). Run with
+#   FAKE_PORTAL=1 LMTE_ENV=LMTE_TEST_PORTAL=1 ci/headless-selftest.sh ci/selftest/portal.txt OUT
+# Expected: OUT/portal.txt lists the two safe links, OUT/opened.txt (the
+# scheme handler) does not exist, and the hostile link reaches neither.
+open @FIXTURES@/agent-plan.md
+caret end
+scroll "## Links"
+click-link "[the runbook]"+1
+click-link "ops@example.com"
+click-link "[run]"+1
+wait 1000
+toplevels
+quit

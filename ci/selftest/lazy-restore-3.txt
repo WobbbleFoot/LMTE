@@ -1,0 +1,26 @@
+# Lazy session restore, step 3 of 4 (KEEP_ENV=1, same OUT). Each tab gets its
+# text when first shown; the long-line tab asks first: Cancel goes back to the
+# tab shown before and leaves it unloaded, Open anyway shows it. Ends with the
+# long-line tab active for step 4.
+tabs
+tab 3
+expect-contains draft over crlf
+status
+tab 4
+expect-contains an untitled draft\nsecond line
+tab 1
+expect-contains # 
+tab 0
+tabs
+tab 2
+wait 300
+toplevels
+respond Cancel
+wait 300
+tabs
+tab 2
+respond Open anyway
+wait 300
+mode
+tabs
+quit

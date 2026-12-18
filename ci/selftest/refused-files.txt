@@ -1,0 +1,15 @@
+# Refused command-line files (run with the arguments
+# file://otherhost/notes.md @FIXTURES@/crlf.md): the window says why
+# (owner decision 2026-12-18), and the local file still opens. Then a drop of
+# a local and a remote file.
+wait 500
+toplevels
+tabs
+respond Close
+drop file://@FIXTURES@/agent-plan.md\r\nsftp://host/x.md\r\n
+wait 500
+toplevels
+respond Close
+wait 300
+tabs
+quit

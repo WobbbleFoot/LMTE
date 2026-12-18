@@ -1,0 +1,30 @@
+# The long-line question (owner decision 3, DECISIONS.md 2026-12-17):
+# a user-initiated open of a file with a line over 20,000 characters asks
+# "Open anyway" or "Cancel". Run with the long-line file on the command line:
+#   ci/headless-selftest.sh ci/selftest/long-line-open.txt OUT @OUT@/generated/long-line.md
+# then ci/selftest/long-line-restore.txt with KEEP_ENV=1 and the same OUT.
+#
+# 1. Command line: asked; Cancel leaves the untitled tab.
+wait 1500
+toplevels
+respond Cancel
+wait 300
+toplevels
+mode
+# 2. Open (as File > Open does): asked again; Open anyway opens it.
+open-start @OUT@/generated/long-line.md
+wait 1500
+toplevels
+respond Open anyway
+wait 1500
+toplevels
+mode
+# 3. Opening it again focuses the tab without asking.
+open-nowait @OUT@/generated/long-line.md
+wait 1000
+toplevels
+# 4. A short file never asks.
+open @FIXTURES@/agent-plan.md
+toplevels
+mode
+quit

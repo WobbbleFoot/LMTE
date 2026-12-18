@@ -1,0 +1,4 @@
+Setup notes
+===========
+
+A .txt file opens rendered too: **bold** works.

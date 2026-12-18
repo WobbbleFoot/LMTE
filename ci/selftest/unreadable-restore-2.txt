@@ -1,0 +1,14 @@
+# A restored tab whose text cannot be read is never saved, step 2 of 2 (after
+# unreadable-restore-1.txt and the caller's changes, KEEP_ENV=1, same OUT).
+# victim.md is listed with a draft (unsaved dot) but neither its draft nor
+# its file can be read. Save all must not write an empty file over it: the
+# tab closes with "Cannot open “victim.md”" and the reason, as showing it
+# does. The caller checks that OUT/victim.md is unchanged.
+tabs
+action win.save-all
+wait 500
+toplevels
+respond Close
+wait 200
+tabs
+quit

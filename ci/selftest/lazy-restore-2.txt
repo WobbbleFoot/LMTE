@@ -1,0 +1,8 @@
+# Lazy session restore, step 2 of 4 (after lazy-restore-1.txt, KEEP_ENV=1,
+# same OUT). Only the active tab is loaded; the others show their titles and
+# modified state. Quitting at once must leave the session file and every
+# draft byte-identical (the caller compares OUT/env/state/lmte-test before
+# and after this run).
+tabs
+status
+quit

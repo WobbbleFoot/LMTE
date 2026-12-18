@@ -1,0 +1,398 @@
+/* LMTE window chrome (DESIGN.md "Chrome"). Colour tokens (an at sign and a
+   token name) are replaced by the light or dark value from theme.rs before
+   the CSS is loaded; none of them is a GTK named colour. */
+
+window.lmte,
+window.lmte-dialog {
+  font-family: Selawik, "Noto Sans", "Adwaita Sans", Cantarell, sans-serif;
+  background-color: @surface;
+  color: @text;
+}
+
+window.lmte popover,
+window.lmte-dialog popover {
+  font-family: Selawik, "Noto Sans", "Adwaita Sans", Cantarell, sans-serif;
+}
+
+/* Tiled (Hyprland reports every window tiled on all edges), maximized and
+   fullscreen windows: square corners, no shadow, no extra border. */
+window.lmte.tiled,
+window.lmte.tiled-top,
+window.lmte.tiled-bottom,
+window.lmte.tiled-left,
+window.lmte.tiled-right,
+window.lmte.maximized,
+window.lmte.fullscreen {
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+}
+
+window.lmte.solid-csd {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Focus ring: 2 px accent, 2 px offset, on every focusable control. The text
+   area itself shows focus with its caret. */
+window.lmte *:focus-visible,
+window.lmte-dialog *:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: 2px;
+}
+
+window.lmte textview:focus-visible {
+  outline: none;
+}
+
+window.lmte textview text selection,
+window.lmte textview text selection:focus-within {
+  background-color: alpha(@accent, @selection_alpha);
+}
+
+/* Row 1: the tab strip is the titlebar. */
+.lmte-titlebar {
+  background-color: @chrome;
+  min-height: 38px;
+  padding: 0;
+  box-shadow: none;
+  border: none;
+}
+
+.lmte-titlebar windowcontrols button {
+  min-width: 28px;
+  min-height: 28px;
+  margin: 0 2px;
+  color: @text;
+}
+
+/* Window buttons use LMTE's tokens, whatever GTK theme is installed. */
+.lmte-titlebar windowcontrols button > image {
+  background-color: transparent;
+}
+
+.lmte-titlebar windowcontrols button:hover > image,
+.lmte-titlebar windowcontrols button:active > image {
+  background-color: @chrome_hover;
+}
+
+window.lmte:backdrop .lmte-titlebar windowcontrols button {
+  color: @muted;
+}
+
+.lmte-tabs {
+  margin-top: 4px;
+  padding-left: 6px;
+}
+
+.lmte-tab {
+  min-width: 120px;
+  min-height: 34px;
+  border-radius: 6px 6px 0 0;
+  background-color: transparent;
+  color: @text;
+}
+
+.lmte-tab:hover {
+  background-color: @chrome_hover;
+}
+
+.lmte-tab.active {
+  background-color: @surface;
+  box-shadow: inset 0 2px 0 0 @accent;
+}
+
+.lmte-tab > .lmte-tab-main {
+  padding: 0 4px 0 12px;
+  min-height: 30px;
+  border-radius: 6px 6px 0 0;
+}
+
+.lmte-tab > button.lmte-tab-close {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: inherit;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  margin: 0 6px 0 2px;
+  border-radius: 4px;
+}
+
+.lmte-tab > button.lmte-tab-close:hover {
+  background-color: @chrome_hover;
+}
+
+.lmte-tab.active > button.lmte-tab-close:hover {
+  background-color: @chrome;
+}
+
+.lmte-dot {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 3px;
+  background-color: @text;
+}
+
+window.lmte:backdrop .lmte-tab label {
+  color: @muted;
+}
+
+button.lmte-newtab {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: @text;
+  min-width: 32px;
+  min-height: 30px;
+  margin: 4px 4px 0 2px;
+  padding: 0;
+  border-radius: 6px;
+  font-size: 1.2em;
+}
+
+button.lmte-newtab:hover {
+  background-color: @chrome_hover;
+}
+
+/* Arrows at both ends of the tab strip, shown only while the tabs do not
+   fit. Same height as a tab. */
+button.lmte-tabscroll {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: @text;
+  min-width: 24px;
+  min-height: 34px;
+  margin: 4px 0 0 0;
+  padding: 0;
+  border-radius: 6px 6px 0 0;
+}
+
+button.lmte-tabscroll:hover {
+  background-color: @chrome_hover;
+}
+
+button.lmte-tabscroll:disabled {
+  opacity: 0.4;
+}
+
+/* Row 2: menus, formatting controls, Settings. */
+.lmte-menurow {
+  background-color: @chrome;
+  min-height: 34px;
+  padding: 0 6px;
+  border-bottom: 1px solid alpha(@line, 0.5);
+}
+
+.lmte-menurow menubar {
+  background: none;
+  box-shadow: none;
+  border: none;
+  padding: 0;
+}
+
+.lmte-menurow menubar > item {
+  padding: 4px 10px;
+  border-radius: 4px;
+  color: @text;
+}
+
+.lmte-menurow menubar > item:hover,
+.lmte-menurow menubar > item:selected {
+  background-color: @chrome_hover;
+}
+
+.lmte-format button,
+.lmte-format menubutton > button,
+.lmte-menurow button.lmte-settings {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: @text;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+  border-radius: 4px;
+}
+
+.lmte-format button:hover,
+.lmte-format menubutton > button:hover,
+.lmte-format menubutton > button:checked,
+.lmte-menurow button.lmte-settings:hover {
+  background-color: @chrome_hover;
+}
+
+.lmte-format button:disabled,
+.lmte-format menubutton > button:disabled,
+.lmte-format menubutton:disabled {
+  opacity: 0.4;
+}
+
+/* Notice bar (read-only file, forced view, recovered text). */
+.lmte-notice {
+  background-color: @code_bg;
+  color: @text;
+  border-bottom: 1px solid alpha(@line, 0.5);
+  padding: 6px 12px;
+}
+
+.lmte-notice button {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: @text;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+
+/* Find and replace bar. */
+.lmte-findbar {
+  background-color: @chrome;
+  border-bottom: 1px solid alpha(@line, 0.5);
+  padding: 6px 12px;
+}
+
+.lmte-findbar entry {
+  min-width: 220px;
+}
+
+.lmte-findbar .lmte-find-count {
+  color: @muted;
+  font-size: 0.9em;
+}
+
+/* Row 4: status bar. */
+.lmte-statusbar {
+  background-color: @chrome;
+  color: @muted;
+  min-height: 26px;
+  font-size: 9pt;
+  padding: 0 8px;
+  border-top: 1px solid alpha(@line, 0.5);
+}
+
+.lmte-statusbar label {
+  color: @muted;
+  padding: 0 10px;
+}
+
+.lmte-statusbar separator {
+  background-color: alpha(@line, 0.5);
+  min-width: 1px;
+  margin: 6px 0;
+}
+
+.lmte-statusbar button.lmte-viewtoggle {
+  min-height: 18px;
+  padding: 0 8px;
+  margin: 3px 6px;
+  border-radius: 3px;
+  border: 1px solid @line;
+  background: none;
+  box-shadow: none;
+  color: @text;
+  font-size: 9pt;
+}
+
+.lmte-statusbar button.lmte-viewtoggle:hover {
+  background-color: @chrome_hover;
+}
+
+.lmte-statusbar button.lmte-viewtoggle:disabled {
+  color: @muted;
+  border-color: alpha(@line, 0.6);
+}
+
+/* Settings page, shown in place of the text area. */
+.lmte-settings {
+  background-color: @surface;
+  color: @text;
+}
+
+.lmte-settings .lmte-settings-title {
+  font-size: 1.5em;
+  font-weight: 700;
+}
+
+.lmte-settings .lmte-settings-group {
+  font-weight: 650;
+  margin-top: 16px;
+}
+
+.lmte-settings .lmte-settings-hint {
+  color: @muted;
+  font-size: 0.9em;
+}
+
+.lmte-settings .lmte-settings-row {
+  min-height: 40px;
+  border-bottom: 1px solid alpha(@line, 0.35);
+}
+
+/* Switches (WCAG 1.4.11: 3:1 for the parts that show the state, tested in
+   theme.rs). Off: a hollow track with a line border and a muted knob. On:
+   an accent track with a surface-coloured knob. No shadows. */
+scrolledwindow.lmte-settings switch {
+  background-image: none;
+  background-color: @surface;
+  border: 1px solid @line;
+  box-shadow: none;
+}
+
+scrolledwindow.lmte-settings switch:hover {
+  background-color: @chrome_hover;
+}
+
+/* The knob sits inside the track, so in both states the track's own colour
+   surrounds it (the on knob is the page colour). */
+scrolledwindow.lmte-settings switch > slider {
+  background-image: none;
+  background-color: @muted;
+  border: none;
+  box-shadow: none;
+  margin: 3px;
+}
+
+scrolledwindow.lmte-settings switch:checked {
+  background-color: @accent;
+  border-color: @accent;
+}
+
+scrolledwindow.lmte-settings switch:checked > slider {
+  background-color: @surface;
+}
+
+/* The on/off glyphs GTK draws inside the track would sit on the knob's
+   colours; the knob position and the fill already show the state. */
+scrolledwindow.lmte-settings switch > image {
+  color: transparent;
+}
+
+/* Small dialogs (Link, Table, Go to line). */
+.lmte-dialog-body {
+  padding: 16px;
+}
+
+.lmte-dialog-title {
+  font-weight: 700;
+  font-size: 1.1em;
+  margin-bottom: 4px;
+}
+
+.lmte-dialog-warning {
+  color: @warning;
+}
+
+window.lmte-dialog button.suggested-action {
+  background: @accent;
+  color: @surface;
+  border: none;
+  box-shadow: none;
+}
+
+window.lmte-dialog button.suggested-action:disabled {
+  opacity: 0.4;
+}

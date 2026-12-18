@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LMTE
+GenericName=Text Editor
+Comment=Read and edit Markdown and plain text
+Exec=lmte %F
+Icon=io.github.wobbblefoot.LMTE
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/markdown;text/plain;text/x-markdown;
+Keywords=markdown;text;editor;notepad;notes;md;
+StartupNotify=true

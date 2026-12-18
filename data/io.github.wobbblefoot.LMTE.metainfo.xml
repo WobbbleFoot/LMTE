@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 wobbblefoot -->
+<component type="desktop-application">
+  <id>io.github.wobbblefoot.LMTE</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later AND OFL-1.1</project_license>
+
+  <name>LMTE</name>
+  <summary>A plain notepad that shows Markdown formatted</summary>
+
+  <developer id="io.github.wobbblefoot">
+    <name>wobbblefoot</name>
+  </developer>
+
+  <description>
+    <p>
+      LMTE is a small, fast notepad with tabs, menus and a status bar, where
+      Markdown is the default format. A Markdown file opens formatted:
+      headings, lists, task boxes, tables, callouts, links and highlighted
+      code. One click away it is the exact text of the file, and saving never
+      rewrites what you did not change.
+    </p>
+    <ul>
+      <li>Edit the formatted text directly, or switch to the raw Markdown</li>
+      <li>Formatting controls for headings, lists, bold, italic, links and tables</li>
+      <li>Keeps each file's encoding, line endings and final newline</li>
+      <li>Safe saving through a temporary file, so a crash never leaves half a file</li>
+      <li>Reopens your tabs and unsaved text after a restart</li>
+      <li>Links open only on Ctrl+click, and only for web and mail addresses</li>
+      <li>No network access, no telemetry and no update checks</li>
+    </ul>
+  </description>
+
+  <!-- The planned repository; it does not exist until the owner creates it. -->
+  <url type="homepage">https://github.com/wobbblefoot/LMTE</url>
+
+  <launchable type="desktop-id">io.github.wobbblefoot.LMTE.desktop</launchable>
+
+  <provides>
+    <binary>lmte</binary>
+    <mediatype>text/markdown</mediatype>
+    <mediatype>text/plain</mediatype>
+  </provides>
+
+  <categories>
+    <category>Utility</category>
+    <category>TextEditor</category>
+  </categories>
+
+  <keywords>
+    <keyword>markdown</keyword>
+    <keyword>text</keyword>
+    <keyword>editor</keyword>
+    <keyword>notepad</keyword>
+  </keywords>
+
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.1.0" date="2026-12-17">
+      <description>
+        <p>First version.</p>
+      </description>
+    </release>
+  </releases>
+</component>

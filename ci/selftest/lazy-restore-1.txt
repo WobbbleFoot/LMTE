@@ -1,0 +1,18 @@
+# Lazy session restore, step 1 of 4: builds a session of six tabs. Run
+# lazy-restore-2.txt, -3.txt and -4.txt after it with KEEP_ENV=1 and the same
+# OUT. Tabs: 0 agent-plan.md, 1 large-1mb.md, 2 long-line.md (one line of
+# 150,000 characters), 3 crlf.md with a draft, 4 an Untitled draft,
+# 5 reporting-plan.md (active).
+open @FIXTURES@/agent-plan.md
+open @FIXTURES@/large-1mb.md
+open-start @OUT@/generated/long-line.md
+respond Open anyway
+wait 500
+open @FIXTURES@/crlf.md
+type draft over crlf\n
+new-tab
+type an untitled draft\nsecond line\n
+open @FIXTURES@/reporting-plan.md
+caret 5
+tabs
+quit

@@ -1,0 +1,27 @@
+# docs/screenshots: agent-plan.md restored at 1268x797 with the caret at its end.
+# Run with a session that restores spikes/fixtures/agent-plan.md (KEEP_ENV=1,
+# as for restore-caret.txt) on a 1920x1080 monitor (SIZE=1920x1080), so mutter
+# does not maximize the window; then copy OUT/*.png to docs/screenshots/.
+idle
+theme light
+scroll top
+png @OUT@/light-formatted.png
+scroll "- [x] Snapshot the production"
+png @OUT@/light-tasks-callouts.png
+scroll "| Step | Rows"
+png @OUT@/light-tables-links.png
+toggle-view
+scroll top
+png @OUT@/light-syntax-view.png
+toggle-view
+theme dark
+scroll top
+png @OUT@/dark-formatted.png
+scroll "- [x] Snapshot the production"
+png @OUT@/dark-tasks-callouts.png
+scroll "The backfill driver"
+png @OUT@/dark-code.png
+settings show
+png @OUT@/dark-settings.png
+settings hide
+quit

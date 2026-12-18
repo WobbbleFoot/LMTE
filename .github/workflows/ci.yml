@@ -1,0 +1,94 @@
+# CI for LMTE: the same gate as ci/run-local.sh (cargo fmt --check, clippy
+# -D warnings, the tests, desktop-file-validate, appstreamcli validate
+# --no-net), on the Debian 13 floor (GTK 4.18, GtkSourceView 5.16, Pango
+# 1.56, GLib 2.84) and on current Arch Linux.
+#
+# The GTK tests need a display: they run under Xvfb on a private session
+# bus with the Cairo renderer (no GPU here). Dependencies are fetched once
+# (`cargo fetch --locked`); every later cargo step runs offline, as locally.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Debian 13's rustc 1.85 is older than the gtk4-rs 0.11 MSRV (1.92).
+  RUST_VERSION: "1.92"
+  GSK_RENDERER: cairo
+  GTK_A11Y: none
+  GDK_BACKEND: x11
+
+jobs:
+  debian-trixie:
+    name: Debian 13 (GTK 4.18 floor)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: System packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            libgtk-4-dev libgtksourceview-5-dev \
+            desktop-file-utils appstream libxml2-utils \
+            xvfb xauth dbus dbus-x11 \
+            fonts-noto-core fonts-noto-mono adwaita-icon-theme
+      - uses: actions/checkout@v4
+      - name: Rust ${{ env.RUST_VERSION }} from rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION" \
+              --component rustfmt --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Versions
+        run: |
+          rustc --version
+          cargo --version
+          pkg-config --modversion gtk4 gtksourceview-5 pango glib-2.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: debian-trixie-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+      - name: ci/run-local.sh
+        run: dbus-run-session -- xvfb-run -a ci/run-local.sh
+
+  arch:
+    name: Arch Linux (current GTK)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: System packages
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust gtk4 gtksourceview5 \
+            desktop-file-utils appstream libxml2 \
+            xorg-server-xvfb xorg-xauth dbus \
+            noto-fonts adwaita-icon-theme
+      - uses: actions/checkout@v4
+      - name: Versions
+        run: |
+          rustc --version
+          cargo --version
+          pkg-config --modversion gtk4 gtksourceview-5 pango glib-2.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: arch-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: arch-${{ hashFiles('Cargo.lock') }}-
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+      - name: ci/run-local.sh
+        run: dbus-run-session -- xvfb-run -a ci/run-local.sh

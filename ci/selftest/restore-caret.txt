@@ -1,0 +1,15 @@
+# Session restore shows the restored caret. Needs KEEP_ENV=1 and a session
+# whose tab has its caret far down a large file, for example:
+#
+#   out=/tmp/lmte-restore; mkdir -p -m 700 "$out/env/state/lmte-test"
+#   printf '[window-0]\ntabs=1\nactive=0\nwidth=960\nheight=680\nmaximized=false\ntab-0-id=r1\ntab-0-path=%s\ntab-0-has-draft=false\ntab-0-caret=%s\n\n[session]\nversion=1\nwindows=1\n' \
+#       "$PWD/spikes/fixtures/large-1mb.md" 1051187 > "$out/env/state/lmte-test/session.ini"
+#   KEEP_ENV=1 ci/headless-selftest.sh ci/selftest/restore-caret.txt "$out"
+#
+# Every frame painted while GTK lays out the lines above the caret shows
+# the caret, and so does the view once it is done.
+caret-watch 8000
+idle
+caret-visible
+status
+quit

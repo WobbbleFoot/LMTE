@@ -1,0 +1,16 @@
+# Session restore (run after long-line-open.txt with KEEP_ENV=1 and the same
+# OUT): the active short file shows at once; the long-line tab comes back
+# unloaded and asks when it is first shown (owner decision, 2026-12-18; until
+# then restore never asked).
+wait 2000
+toplevels
+tabs
+tab 0
+wait 500
+toplevels
+respond Open anyway
+wait 500
+mode
+tab 1
+mode
+quit
