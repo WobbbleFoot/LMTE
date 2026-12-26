@@ -28,9 +28,12 @@
 //!    split off, the path is percent-decoded once and resolved against the
 //!    document's folder with realpath. It must be a regular file ending in
 //!    .md, .markdown or .txt (any case). No folder (unsaved document) means
-//!    refused.
+//!    refused, and so is a path into an automounter's folder such as `/net`,
+//!    where looking at `/net/HOST` contacts HOST.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use glib::{Uri, UriFlags};
 
@@ -200,7 +203,7 @@ fn classify_inner(dest: &str, doc_dir: Option<&Path>) -> Result<LinkTarget, Refu
             fragment: decode_component(fragment)?,
         });
     }
-    classify_relative(dest, doc_dir)
+    classify_relative(dest, doc_dir, &automounts())
 }
 
 // ---------------------------------------------------------------------------
@@ -583,7 +586,11 @@ fn mailto_has_attachment(uri: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Relative references
 
-fn classify_relative(dest: &str, doc_dir: Option<&Path>) -> Result<LinkTarget, RefusalReason> {
+fn classify_relative(
+    dest: &str,
+    doc_dir: Option<&Path>,
+    automounts: &[PathBuf],
+) -> Result<LinkTarget, RefusalReason> {
     let (path_part, fragment) = match dest.split_once('#') {
         Some((path, fragment)) => (path, Some(fragment)),
         None => (dest, None),
@@ -597,6 +604,10 @@ fn classify_relative(dest: &str, doc_dir: Option<&Path>) -> Result<LinkTarget, R
         _ => None,
     };
     let dir = doc_dir.ok_or(RefusalReason::NoDocumentFolder)?;
+    // Before anything looks at the path: that alone can make a mount.
+    if !automounts.is_empty() && reaches_automount(dir, &decoded, automounts) {
+        return Err(RefusalReason::NetworkPath);
+    }
     let canonical =
         std::fs::canonicalize(dir.join(&decoded)).map_err(|_| RefusalReason::NotAnOpenableFile)?;
     let is_file = std::fs::metadata(&canonical).is_ok_and(|m| m.is_file());
@@ -613,6 +624,115 @@ fn classify_relative(dest: &str, doc_dir: Option<&Path>) -> Result<LinkTarget, R
         path: canonical,
         fragment,
     })
+}
+
+/// Folders whose entries are mounted when something looks at them, under names
+/// that can say which host to ask: indirect automounter maps (`/net -hosts`)
+/// and AFS. Read at most every two seconds: a document's links are checked
+/// one by one.
+fn automounts() -> Arc<[PathBuf]> {
+    const KEEP: Duration = Duration::from_secs(2);
+    static SEEN: Mutex<Option<(Instant, Arc<[PathBuf]>)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, found)) = &*seen
+        && at.elapsed() < KEEP
+    {
+        return found.clone();
+    }
+    let info = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    let found: Arc<[PathBuf]> = automounts_in(&info).into();
+    *seen = Some((Instant::now(), found.clone()));
+    found
+}
+
+fn automounts_in(mountinfo: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut out = Vec::new();
+    for line in mountinfo.split(|&b| b == b'\n') {
+        let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+        let (Some(point), Some(dash)) = (fields.get(4), fields.iter().position(|f| *f == b"-"))
+        else {
+            continue;
+        };
+        // A direct map mounts one fixed thing; the kernel says which it is.
+        let options = fields.get(dash + 3).copied().unwrap_or_default();
+        let by_name = match fields.get(dash + 1) {
+            Some(&b"autofs") => options.split(|&b| b == b',').any(|o| o == b"indirect"),
+            Some(&b"afs") => *point == b"/afs",
+            _ => false,
+        };
+        if by_name {
+            out.push(std::ffi::OsString::from_vec(unescape_octal(point)).into());
+        }
+    }
+    out
+}
+
+/// mountinfo writes space, tab, newline and backslash as `\ooo`.
+fn unescape_octal(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if let [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', ..] = s[i..] {
+            out.push((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0'));
+            i += 4;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Whether resolving `path` from the document's folder `dir` would look at an
+/// entry of one of `automounts`, other than the entry the document itself is
+/// in. Follows the path one component at a time, links included, and looks at
+/// nothing beyond the entry that decides it.
+fn reaches_automount(dir: &Path, path: &str, automounts: &[PathBuf]) -> bool {
+    // The document was read from there, so this contacts nothing new.
+    let home = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let entry = |p: &Path| {
+        automounts.iter().find_map(|m| {
+            let name = p.strip_prefix(m).ok()?.components().next()?;
+            Some(m.join(name))
+        })
+    };
+    let own = entry(&home);
+    let push = |todo: &mut Vec<PathBuf>, p: &Path| {
+        todo.extend(p.components().rev().map(|c| PathBuf::from(c.as_os_str())));
+    };
+    let mut todo = Vec::new();
+    push(&mut todo, Path::new(path));
+    let mut at = home;
+    let mut links = 0;
+    while let Some(step) = todo.pop() {
+        match step.components().next() {
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            Some(Component::RootDir) => {
+                at = PathBuf::from("/");
+                continue;
+            }
+            Some(Component::Normal(_)) => at.push(&step),
+            _ => continue,
+        }
+        let reached = entry(&at);
+        if reached.is_some() && reached != own {
+            return true;
+        }
+        if let Ok(to) = std::fs::read_link(&at) {
+            links += 1;
+            if links > 40 {
+                // realpath gives up here too.
+                return false;
+            }
+            at.pop();
+            push(&mut todo, &to);
+        }
+    }
+    false
 }
 
 fn has_openable_extension(path: &Path) -> bool {
@@ -705,6 +825,73 @@ mod tests {
             assert!(!is_forbidden_raw(c), "{c:?}");
             assert!(!is_forbidden_decoded(c), "{c:?}");
         }
+    }
+
+    #[test]
+    fn automounts_that_name_hosts_are_found() {
+        let info = b"\
+22 28 0:21 / /proc rw,nosuid shared:12 - proc proc rw\n\
+40 28 0:35 / /proc/sys/fs/binfmt_misc rw shared:13 - autofs systemd-1 rw,fd=44,timeout=0,direct,pipe_ino=1\n\
+50 28 0:40 / /net rw,relatime shared:20 - autofs -hosts rw,fd=7,timeout=300,indirect,pipe_ino=2\n\
+51 28 0:41 / /my\\040maps rw - autofs /etc/auto.x rw,fd=8,indirect\n\
+52 28 0:42 / /afs rw - afs none rw,dyn\n\
+53 28 0:43 / /mnt/vol rw - afs #cell:vol rw\n\
+54 28 8:1 / / rw - ext4 /dev/sda1 rw\n";
+        let found = automounts_in(info);
+        assert_eq!(found, ["/net", "/my maps", "/afs"].map(PathBuf::from));
+        assert!(automounts_in(b"\n1 2\n - \n").is_empty());
+    }
+
+    #[test]
+    fn links_into_an_automounters_folder_are_refused() {
+        let root = std::env::temp_dir().join(format!("lmte-links-auto-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for f in [
+            "docs/a.md",
+            "net/evil/a.md",
+            "net/ours/a.md",
+            "net/ours/b.md",
+        ] {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        let docs = root.join("docs");
+        std::os::unix::fs::symlink("../net/evil", docs.join("link")).unwrap();
+        std::os::unix::fs::symlink("loop", docs.join("loop")).unwrap();
+        let net = [root.join("net")];
+        let refused = |dest: &str, dir: &Path, auto: &[PathBuf]| {
+            classify_relative(dest, Some(dir), auto) == Err(RefusalReason::NetworkPath)
+        };
+        let absolute = format!("{}/net/evil/a.md", root.display());
+        for dest in [
+            absolute.as_str(),
+            "../net/evil/a.md",
+            "../net/evil/missing.md",
+            // Walking through it is enough to contact the host.
+            "../net/evil/../../docs/a.md",
+            "%2E%2E/net/%65vil/a.md",
+            "link/a.md",
+        ] {
+            assert!(refused(dest, &docs, &net), "{dest}");
+            assert!(!refused(dest, &docs, &[]), "{dest}");
+        }
+        for dest in ["a.md", "../docs/a.md", "../net", "loop/x.md", "gone/x.md"] {
+            assert!(!refused(dest, &docs, &net), "{dest}");
+        }
+        // A document that lives there reaches its own host, no other.
+        let ours = root.join("net/ours");
+        assert!(classify_relative("b.md", Some(&ours), &net).is_ok());
+        assert!(refused("../evil/a.md", &ours, &net));
+        // The document's folder is gone, but an absolute path does not need it.
+        assert!(refused(&absolute, &root.join("gone"), &net));
     }
 
     #[test]
