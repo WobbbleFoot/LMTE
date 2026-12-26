@@ -261,3 +261,25 @@ fn only_syntax_view_has_a_style_scheme() {
         assert_eq!(scheme(), None);
     });
 }
+
+/// Tests run with a long parse budget (see `force::TEST_PARSE_BUDGET_MS`);
+/// the shipped one stays 500 ms, and a parse over the budget shows Syntax.
+#[test]
+fn a_parse_over_the_budget_shows_syntax() {
+    use crate::force::{PARSE_BUDGET, TEST_PARSE_BUDGET_MS};
+    use std::sync::atomic::Ordering;
+    assert_eq!(PARSE_BUDGET, Duration::from_millis(500));
+    gtk::test_synced(|| {
+        struct Reset(u64);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_PARSE_BUDGET_MS.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset(TEST_PARSE_BUDGET_MS.swap(0, Ordering::Relaxed));
+        let f = Fixture::new("# Title\n\nsome **text**\n");
+        f.wait_idle();
+        assert_eq!(f.view.mode(), ViewMode::Syntax);
+        assert_eq!(f.view.forced(), Some(ForceReason::SlowParse));
+    });
+}

@@ -42,6 +42,12 @@ pub struct MarkdownView {
     pub(crate) applying: Cell<bool>,
     /// Set while `set_text` replaces the text: buffer signals are ignored.
     pub(crate) suspend: Cell<bool>,
+    /// A new text is being put in: nothing of it is laid out yet, and the
+    /// view will show its top.
+    pub(crate) opening: Cell<bool>,
+    /// The code and tables near the screen may lack colours and pads while
+    /// tag work is left elsewhere ([`Self::post_near`]).
+    pub(crate) near_post: Cell<bool>,
     pub(crate) prefer_formatted: Cell<bool>,
     pub(crate) mode: Cell<ViewMode>,
     pub(crate) forced: Cell<Option<ForceReason>>,
@@ -874,4 +880,8 @@ pub(crate) fn formatted_seq(v: &super::MarkdownView) -> Option<u64> {
 
 pub(crate) fn formatting_settled(v: &super::MarkdownView) -> bool {
     v.imp().formatting_settled()
+}
+
+pub(crate) fn visible_progress(v: &super::MarkdownView) -> (bool, bool) {
+    v.imp().visible_progress()
 }

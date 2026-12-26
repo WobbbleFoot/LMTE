@@ -18,6 +18,7 @@
 
 use crate::ViewMode;
 use crate::engine::{OverlayWindow, TableMode, TableState};
+use crate::highlight::{MAX_BLOCK, Pass};
 use crate::imp::MarkdownView;
 use crate::tags::TagKind;
 use gtk::glib;
@@ -333,15 +334,24 @@ impl MarkdownView {
     /// every block and table once this pass did some work; a pass that finds
     /// nothing to do runs to its end (a table whose state is current costs a
     /// binary search and no text is read, so thousands of padded tables take
-    /// well under a millisecond) but never past [`POST_HARD_STOP`].
+    /// well under a millisecond) but never past [`POST_HARD_STOP`]. A large
+    /// code block is worked on in steps that keep to the budget themselves
+    /// ([`crate::hl_inc`]); a small one waits for the next pass when it
+    /// would not fit the time left.
     pub(crate) fn run_post(&self, budget: Duration) -> bool {
         if self.mode.get() != ViewMode::Formatted || self.eng.borrow().has_work() {
             return false;
         }
+        self.near_post.set(false);
         let t0 = Instant::now();
         self.eng.borrow_mut().ensure_current();
         crate::prof::time("post: stale tables", || self.drop_stale_tables());
         crate::prof::time("post: stale highlights", || self.drop_stale_highlights());
+        // Before any highlighting, so it never removes a new colour.
+        let (stripped, more) = crate::prof::time("post: strip", || self.strip_highlights(t0));
+        if more {
+            return true;
+        }
         let vis = self.visible_range();
         let span = vis.end.saturating_sub(vis.start).max(4096);
         let window = vis.start.saturating_sub(span)..vis.end + span;
@@ -356,7 +366,7 @@ impl MarkdownView {
             })
         };
         let hard = budget.max(POST_HARD_STOP);
-        let mut did = false;
+        let mut did = stripped;
         let over = |did: bool| {
             let t = t0.elapsed();
             (did && t >= budget) || t >= hard
@@ -365,9 +375,27 @@ impl MarkdownView {
             if over(did) {
                 return true;
             }
-            if let Some(lang) = lang {
-                did |= crate::prof::time("highlight", || self.highlight_block(&content, &lang));
+            let Some(lang) = lang.filter(|_| content.len() <= MAX_BLOCK) else {
+                continue;
+            };
+            let _hl = crate::prof::Scope::new("highlight");
+            if content.len() > crate::hl_inc::large() {
+                let (d, more) = self.highlight_large(&content, &lang, t0, did);
+                if more {
+                    return true;
+                }
+                did = d;
+            } else {
+                let left = did.then(|| budget.saturating_sub(t0.elapsed()));
+                match self.highlight_block(&content, &lang, left) {
+                    Pass::Current => {}
+                    Pass::Did => did = true,
+                    Pass::Later => return true,
+                }
             }
+        }
+        if self.release_large_scratch(t0) {
+            return true;
         }
         // Tables: those near the viewport first, then the rest outward from
         // it. Every table is padded in the end, because one that never was
@@ -398,6 +426,97 @@ impl MarkdownView {
         // at none.
         eng.post_window = OverlayWindow::Clean;
         false
+    }
+
+    /// [`Self::run_post`] for the text near the screen only, while tag work is
+    /// left elsewhere: a long document otherwise shows its first screen
+    /// without colours and with ragged tables until all of it has its tags.
+    /// Nearest the screen first; the complete pass still looks at everything
+    /// and finds this done.
+    pub(crate) fn post_near(&self, budget: Duration) {
+        /// A table is measured in one go: none is begun after this much of
+        /// the budget.
+        const TABLE: u32 = 2;
+        let t0 = Instant::now();
+        self.eng.borrow_mut().ensure_current();
+        self.drop_stale_tables();
+        self.drop_stale_highlights();
+        let (mut did, more) = self.strip_highlights(t0);
+        if more {
+            return;
+        }
+        let vis = self.visible_range();
+        let away =
+            |r: &CharRange| (r.start.saturating_sub(vis.end)).max(vis.start.saturating_sub(r.end));
+        enum Work {
+            Code(CharRange, String),
+            Table(usize),
+        }
+        let near = self.eng.borrow().near.clone();
+        let mut work: Vec<(usize, Work)> = Vec::new();
+        {
+            let eng = self.eng.borrow();
+            let Some(doc) = eng.doc.as_ref() else {
+                self.near_post.set(false);
+                return;
+            };
+            // One large block at a time has its place kept: of several, the
+            // first is coloured here.
+            let mut large = false;
+            for c in doc.code_blocks_overlapping(near.start, near.end) {
+                let Some(lang) = c.lang.filter(|_| c.content.len() <= MAX_BLOCK) else {
+                    continue;
+                };
+                let is_large = c.content.len() > crate::hl_inc::large();
+                if is_large && std::mem::replace(&mut large, true) {
+                    continue;
+                }
+                if !c.content.is_empty() && !eng.coloured(&c.content, near.end) {
+                    work.push((away(&c.content), Work::Code(c.content, lang)));
+                }
+            }
+            for i in doc.tables_overlapping(near.start, near.end) {
+                if let Some(t) = doc.table_range(i)
+                    && near.start <= t.start
+                    && t.end <= near.end
+                    && eng.table_state(&t).is_none()
+                    && !eng.source_tables.contains(&i)
+                {
+                    work.push((away(&t), Work::Table(i)));
+                }
+            }
+        }
+        work.sort_by_key(|(d, _)| *d);
+        for (_, w) in work {
+            let used = t0.elapsed();
+            if did && used >= budget {
+                return;
+            }
+            match w {
+                Work::Code(content, lang) if content.len() > crate::hl_inc::large() => {
+                    let (d, more) = self.highlight_large(&content, &lang, t0, did);
+                    if more {
+                        return;
+                    }
+                    did = d;
+                }
+                Work::Code(content, lang) => {
+                    let left = did.then(|| budget.saturating_sub(used));
+                    match self.highlight_block(&content, &lang, left) {
+                        Pass::Current => {}
+                        Pass::Did => did = true,
+                        Pass::Later => return,
+                    }
+                }
+                Work::Table(i) => {
+                    if did && used >= budget / TABLE {
+                        return;
+                    }
+                    did |= self.pad_table_if_needed(i);
+                }
+            }
+        }
+        self.near_post.set(false);
     }
 
     /// The tables the post pass looks at (every table after a width, font

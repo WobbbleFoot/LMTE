@@ -73,7 +73,7 @@ pub(crate) fn place_at(text: &str, f: f64) -> usize {
     total
 }
 
-fn private_display() -> bool {
+pub(crate) fn private_display() -> bool {
     std::env::var("WAYLAND_DISPLAY").is_ok_and(|d| d.starts_with("lmte-"))
 }
 
@@ -123,6 +123,8 @@ fn frame_bench() {
             f.view.width(),
             f.view.height()
         );
+        println!("  open {} rss_kb={}", longest_since_last(), rss_kb());
+        long_phases();
         let b = f.buf();
         let mut places: Vec<(f64, usize)> = at
             .iter()
@@ -147,7 +149,7 @@ fn frame_bench() {
             crate::bench::take_longest();
             crate::bench::take_formatted();
             crate::bench::take_phase_report();
-            crate::bench::take_timeline();
+            longest_since_last();
             let mut rng = Rng::new(offset as u64);
             let start = Instant::now() + Duration::from_millis(20);
             let interval = Duration::from_nanos(1_000_000_000 / 30);
@@ -215,6 +217,9 @@ fn frame_bench() {
             println!("  {}", stat("frame_ms", &frame));
             println!("  {}", stat("key_ms", &key));
             println!("  {}", stat("slice_ms", &slice));
+            let mut cpu: Vec<f64> = crate::bench::take_cpu().into_iter().map(ms).collect();
+            cpu.retain(|c| *c >= 0.5);
+            println!("  {} (dispatches over 0.5 ms)", stat("slice_cpu_ms", &cpu));
             println!("  {} unformatted={unformatted}", stat("fmt_ms", &fmt));
             println!(
                 "  worker_ms={:.1} over typing_s={:.2}: {:.1} % of one core",
@@ -226,6 +231,80 @@ fn frame_bench() {
                 println!("  phase {}", line.trim());
             }
         }
+        // `LMTE_FB_TOGGLE`: text put before the line at each place, and taken
+        // out again (an opened string or comment changes all that follows).
+        if let Ok(t) = std::env::var("LMTE_FB_TOGGLE") {
+            for &frac in &at {
+                let offset = place_at(&f.view.text(), frac);
+                let mut i = b.iter_at_offset(offset as i32);
+                i.set_line_offset(0);
+                b.place_cursor(&i);
+                let from = i.offset();
+                for what in ["in", "out"] {
+                    longest_since_last();
+                    let t0 = Instant::now();
+                    if what == "in" {
+                        b.insert(&mut b.iter_at_offset(from), &t);
+                    } else {
+                        b.delete(
+                            &mut b.iter_at_offset(from),
+                            &mut b.iter_at_offset(from + t.chars().count() as i32),
+                        );
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !f.view.formatting_settled() {
+                        assert!(Instant::now() < deadline, "never settled");
+                        spin_for(Duration::from_millis(1));
+                    }
+                    println!(
+                        "FB toggle {t:?} {what} at {frac}: formatted_ms={:.1} {}",
+                        ms(t0.elapsed()),
+                        longest_since_last()
+                    );
+                    long_phases();
+                }
+            }
+            println!("  rss_kb={}", rss_kb());
+        }
         crate::bench::set_enabled(false);
     });
+}
+
+/// The phases since the last call with a call over 5 ms.
+fn long_phases() {
+    for l in crate::bench::take_phase_report().lines() {
+        let max = l.rsplit("max ").next().unwrap_or("");
+        let long = match max.strip_suffix("ms").and_then(|v| v.parse::<f64>().ok()) {
+            Some(v) => v > 5.0,
+            None => !max.contains('µ') && !max.contains('n'),
+        };
+        if long {
+            println!("  long {}", l.trim());
+        }
+    }
+}
+
+/// The LMTE dispatches since the last call: the longest, and how many.
+fn longest_since_last() -> String {
+    let all: Vec<f64> = crate::bench::take_timeline()
+        .into_iter()
+        .filter(|(n, ..)| !n.ends_with("(worker)"))
+        .map(|(_, _, d)| ms(d))
+        .collect();
+    let cpu: Vec<f64> = crate::bench::take_cpu().into_iter().map(ms).collect();
+    format!(
+        "{} {} cpu_total {:.0}",
+        stat("dispatch_ms", &all),
+        stat("cpu_ms", &cpu),
+        cpu.iter().sum::<f64>()
+    )
+}
+
+fn rss_kb() -> String {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .map_or_else(String::new, |v| {
+            v.trim().trim_end_matches(" kB").to_string()
+        })
 }

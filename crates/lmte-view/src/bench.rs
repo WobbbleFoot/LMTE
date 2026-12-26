@@ -26,6 +26,19 @@ thread_local! {
     static TIMELINE: RefCell<Vec<(&'static str, Instant, Duration)>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the time on a CPU of each [`dispatch`].
+    static CPU: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Tests: the CPU time of each dispatch since the last call. A busy machine
+/// stretches it far less than the wall-clock time.
+#[cfg(test)]
+pub(crate) fn take_cpu() -> Vec<Duration> {
+    CPU.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
 /// One parse result whose tag work finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Formatted {
@@ -58,9 +71,16 @@ pub(crate) fn dispatch<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
     if !enabled() {
         return f();
     }
+    #[cfg(test)]
+    let cpu = crate::tests::cpu_time();
     let t = Instant::now();
     let r = f();
     note_dispatch(name, t.elapsed());
+    #[cfg(test)]
+    CPU.with(|c| {
+        c.borrow_mut()
+            .push(crate::tests::cpu_time().saturating_sub(cpu))
+    });
     r
 }
 

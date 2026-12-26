@@ -52,6 +52,8 @@ pub(crate) fn timer_wait(wait: Duration) -> Duration {
 }
 
 pub(crate) const OPEN_WAIT: Duration = Duration::from_millis(120);
+/// The most text taken to be on one screen when the work is ordered.
+const WINDOW_MAX: usize = 16 * 1024;
 /// Budget for decorating the visible region before the first paint.
 const OPEN_SLICE: Duration = Duration::from_millis(40);
 
@@ -131,7 +133,13 @@ impl MarkdownView {
                 return glib::ControlFlow::Break;
             };
             let imp = v.imp();
-            if crate::bench::dispatch("slices", || imp.run_slices(SLICE)) {
+            let more = if imp.near_post_due() {
+                crate::bench::dispatch("near post", || imp.post_near(SLICE));
+                true
+            } else {
+                crate::bench::dispatch("slices", || imp.run_slices(SLICE))
+            };
+            if more {
                 glib::ControlFlow::Continue
             } else {
                 let _ = imp.slice_src.take();
@@ -205,6 +213,50 @@ impl MarkdownView {
             && eng.formatted == Some(eng.doc_snapshot)
     }
 
+    /// How far the formatting of what is on screen is (benchmarks, tests):
+    /// (its text has all its tags, it is also coloured and its tables are
+    /// aligned). Reads only.
+    pub(crate) fn visible_progress(&self) -> (bool, bool) {
+        if self.mode.get() != ViewMode::Formatted
+            || self.fixup_src.borrow().is_some()
+            || self.reveal_stale.get()
+            || self.overlays_stale.get()
+        {
+            return (false, false);
+        }
+        let vis = self.visible_range();
+        let meets = |r: &CharRange| r.start < vis.end && r.end > vis.start;
+        let eng = self.eng.borrow();
+        let Some(doc) = eng.doc.as_ref() else {
+            return (false, false);
+        };
+        if eng.doc_seq != eng.log.seq()
+            || eng.aux_seq != eng.log.seq()
+            || eng.full_diff
+            || eng.queue.iter().any(meets)
+            || eng.items.iter().any(|it| meets(&it.range))
+            || eng.unstripped.iter().any(|(r, _)| meets(r))
+            || eng.overlay_items.iter().any(|(_, it)| meets(&it.range))
+        {
+            return (false, false);
+        }
+        let coloured = doc
+            .code_blocks_overlapping(vis.start, vis.end)
+            .into_iter()
+            .filter(|c| {
+                c.lang.is_some()
+                    && !c.content.is_empty()
+                    && c.content.len() <= crate::highlight::MAX_BLOCK
+            })
+            .all(|c| eng.coloured(&c.content, vis.end));
+        let aligned = doc
+            .tables_overlapping(vis.start, vis.end)
+            .into_iter()
+            .filter_map(|i| doc.table_range(i))
+            .all(|t| t.is_empty() || eng.table_state(&t).is_some());
+        (true, coloured && aligned)
+    }
+
     fn cancel(&self, slot: &std::cell::RefCell<Option<glib::SourceId>>) {
         if let Some(id) = slot.take() {
             id.remove();
@@ -273,7 +325,7 @@ impl MarkdownView {
         let w = self.obj().downgrade();
         let watched = job.clone();
         let id = glib::timeout_add_local_once(
-            force::PARSE_BUDGET + Duration::from_millis(50),
+            force::parse_budget() + Duration::from_millis(50),
             move || {
                 let Some(v) = w.upgrade() else { return };
                 let imp = v.imp();
@@ -337,14 +389,14 @@ impl MarkdownView {
             self.force_sticky(ForceReason::ParserPanic);
             return;
         };
-        if outcome.elapsed > force::PARSE_BUDGET {
+        if outcome.elapsed > force::parse_budget() {
             self.force_sticky(ForceReason::SlowParse);
             return;
         }
         crate::prof::add("parse(worker)", outcome.elapsed);
         crate::bench::note_worker(outcome.times);
-        let vis = self.visible_range();
-        {
+        let near = self.work_window();
+        let cold = {
             let mut eng = self.eng.borrow_mut();
             let cold = eng.model.is_empty() || eng.has_diff_work();
             let hint = crate::engine::ResultHint {
@@ -359,7 +411,7 @@ impl MarkdownView {
             let len = eng.doc.as_ref().map_or(0, |d| d.char_len());
             if cold {
                 eng.overlay_window = OverlayWindow::Full;
-                eng.queue_all(len, vis);
+                eng.queue_all(len, near);
             } else {
                 if changed > eng.small_change() {
                     eng.overlay_window = OverlayWindow::Full;
@@ -367,19 +419,22 @@ impl MarkdownView {
                 // Only where the result can differ from the tags applied:
                 // the changed blocks and the dirty ranges, visible part
                 // first, so the work follows the change, not the document.
-                eng.queue_regions(&vis);
+                eng.queue_regions(&near);
             }
-        }
+            cold
+        };
         self.reveal_stale.set(true);
         self.overlays_stale.set(true);
         let (r, st, rv) = self.counters.get();
         self.counters.set((r + 1, st, rv));
         self.on_new_document();
+        self.near_post.set(self.near_post.get() || cold);
         if first_slice > SLICE {
-            // Opening: decorate the visible region before the first paint.
+            // Opening: decorate the visible region, and no more, before the
+            // first paint.
             self.update_reveal();
             self.update_overlays();
-            if self.run_slices(first_slice) {
+            if self.run_slices_for(first_slice, true) {
                 self.schedule_slices();
             } else {
                 self.schedule_post();
@@ -442,6 +497,7 @@ impl MarkdownView {
             self.cancel(slot);
         }
         self.inflight.take();
+        self.near_post.set(false);
         self.want_parse.set(false);
         self.first_unprocessed.set(None);
         self.parse_due.set(None);
@@ -449,6 +505,10 @@ impl MarkdownView {
             self.strip_all();
         }
         self.eng.borrow_mut().reset();
+        if mode != ViewMode::Formatted {
+            // No post pass will give its memory back.
+            self.scratch.borrow_mut().large = None;
+        }
         match mode {
             ViewMode::Formatted | ViewMode::Plain => {
                 b.set_language(None);
@@ -499,6 +559,7 @@ impl MarkdownView {
             self.cancel(slot);
         }
         self.inflight.take();
+        self.near_post.set(false);
         self.want_parse.set(false);
         self.first_unprocessed.set(None);
         self.parse_due.set(None);
@@ -520,11 +581,13 @@ impl MarkdownView {
         // the fixup, before the first paint.
         self.hyphens_stale.set(true);
         self.schedule_fixup();
+        self.opening.set(true);
         let before = self.mode.get();
         self.update_mode();
         if before == ViewMode::Formatted && self.mode.get() == ViewMode::Formatted {
             self.start_parse(Some(OPEN_WAIT));
         }
+        self.opening.set(false);
     }
 
     // ------------------------------------------------------------ slices
@@ -535,12 +598,17 @@ impl MarkdownView {
         let b = self.buffer();
         let len = b.char_count().max(0) as usize;
         let r = obj.visible_rect();
+        // (Before the first layout GTK takes every line to be at 0, and names
+        // the last one.)
+        let top = if r.y() <= 0 {
+            b.start_iter()
+        } else {
+            obj.line_at_y(r.y()).0
+        };
         if r.height() < 2 || !obj.is_mapped() {
-            let (top, _) = obj.line_at_y(r.y().max(0));
             let s = top.offset().max(0) as usize;
-            return s..(s + 16 * 1024).min(len);
+            return s..(s + WINDOW_MAX).min(len);
         }
-        let (top, _) = obj.line_at_y(r.y());
         let (mut bot, _) = obj.line_at_y(r.y() + r.height());
         if !bot.ends_line() {
             bot.forward_to_line_end();
@@ -548,6 +616,50 @@ impl MarkdownView {
         let s = top.offset().max(0) as usize;
         let e = (bot.offset().max(0) as usize + 1).min(len);
         s..e.max(s)
+    }
+
+    /// The text whose tag work is done first: what is on screen and a screen
+    /// on either side of it; the top while a text is being opened (its lines
+    /// have no heights yet, which put all of it "on screen"). It decides the
+    /// order of the work only.
+    pub(crate) fn work_window(&self) -> CharRange {
+        let len = self.buffer().char_count().max(0) as usize;
+        if self.opening.get() {
+            return 0..WINDOW_MAX.min(len);
+        }
+        let vis = self.on_screen();
+        let screen = vis.len();
+        vis.start.saturating_sub(screen)..(vis.end + screen).min(len)
+    }
+
+    /// The visible range, but at most [`WINDOW_MAX`] of it: lines GTK has
+    /// not laid out yet count 0 px.
+    fn on_screen(&self) -> CharRange {
+        let vis = self.visible_range();
+        vis.start..vis.end.min(vis.start + WINDOW_MAX)
+    }
+
+    /// Puts the work for what is on screen first, unless it is already. The
+    /// pending work must be in current coordinates.
+    fn keep_near_first(&self) {
+        let vis = self.on_screen();
+        let near = self.eng.borrow().near.clone();
+        if vis.start < near.start || vis.end > near.end {
+            let w = self.work_window();
+            let _t = crate::prof::Scope::new("prioritize");
+            self.eng.borrow_mut().prioritize(&w);
+            self.near_post.set(true);
+        }
+    }
+
+    /// The text near the screen has its tags, and its colours and pads are
+    /// not to wait for the tags of all the rest.
+    pub(crate) fn near_post_due(&self) -> bool {
+        if !self.near_post.get() || self.mode.get() != ViewMode::Formatted {
+            return false;
+        }
+        let eng = self.eng.borrow();
+        eng.unstripped.is_empty() && !eng.near_main_work() && !eng.near_overlay_work()
     }
 
     pub(crate) fn on_scrolled(&self) {
@@ -564,12 +676,11 @@ impl MarkdownView {
             // Before the frame that shows it.
             self.strip_pending(Some(self.strip_window()), SLICE);
         }
-        let vis = self.visible_range();
+        self.eng.borrow_mut().catch_up();
+        self.keep_near_first();
         let more = {
-            let mut eng = self.eng.borrow_mut();
-            eng.catch_up();
-            eng.prioritize(&vis);
-            eng.has_work()
+            let eng = self.eng.borrow();
+            eng.has_work() || eng.has_overlay_work()
         };
         if more {
             self.schedule_slices();
@@ -578,8 +689,15 @@ impl MarkdownView {
         }
     }
 
-    /// Runs tag work for up to `budget`. Returns true when work remains.
+    /// Runs tag work for up to `budget`: near the screen first (the role
+    /// tags, then the overlays), then the same everywhere else. Returns true
+    /// when work remains.
     pub(crate) fn run_slices(&self, budget: Duration) -> bool {
+        self.run_slices_for(budget, false)
+    }
+
+    /// [`Self::run_slices`]; `near`: only what is near the screen.
+    pub(crate) fn run_slices_for(&self, budget: Duration, near: bool) -> bool {
         if self.mode.get() != ViewMode::Formatted {
             return false;
         }
@@ -594,16 +712,28 @@ impl MarkdownView {
                 return self.eng.borrow().has_work() || self.eng.borrow().has_overlay_work();
             }
         }
+        self.keep_near_first();
         loop {
-            let (need_diff, queued, overlay) = {
+            let (need_diff, queued, main, overlay_next) = {
                 let e = self.eng.borrow();
+                let main = e.has_diff_work();
+                let near_main = e.near_main_work();
+                let near_overlay = e.near_overlay_work();
+                if near && !near_main && !near_overlay {
+                    return main || e.has_overlay_work();
+                }
                 (
                     e.items.is_empty(),
                     !e.queue.is_empty(),
-                    e.has_overlay_work(),
+                    main,
+                    e.has_overlay_work() && !near_main && (near_overlay || !main),
                 )
             };
-            if need_diff && self.eng.borrow().full_diff {
+            if overlay_next {
+                crate::prof::time("apply_overlay_items", || {
+                    self.apply_overlay_items(&b, t0, budget, main || near)
+                });
+            } else if need_diff && self.eng.borrow().full_diff {
                 let mut eng = self.eng.borrow_mut();
                 eng.full_diff = false;
                 eng.ensure_current();
@@ -637,10 +767,6 @@ impl MarkdownView {
                 eng.load_items(patches);
             } else if !need_diff {
                 crate::prof::time("apply_items", || self.apply_items(&b, t0, budget));
-            } else if overlay {
-                crate::prof::time("apply_overlay_items", || {
-                    self.apply_overlay_items(&b, t0, budget)
-                });
             } else {
                 return false;
             }
@@ -651,14 +777,18 @@ impl MarkdownView {
         }
     }
 
-    /// Applies queued overlay items until the budget is used.
-    fn apply_overlay_items(&self, b: &gtk::TextBuffer, t0: Instant, budget: Duration) {
+    /// Applies queued overlay items until the budget is used; `near`: only
+    /// those near the screen, which are at the front.
+    fn apply_overlay_items(&self, b: &gtk::TextBuffer, t0: Instant, budget: Duration, near: bool) {
         let mut eng = self.eng.borrow_mut();
         let mut tags = self.tags.borrow_mut();
         let tags = tags.as_mut().expect("tags");
         let mut done: Vec<(Layer, Item)> = Vec::new();
         self.applying.set(true);
-        while let Some((layer, it)) = eng.overlay_items.pop_front() {
+        while !near || eng.near_overlay_work() {
+            let Some((layer, it)) = eng.overlay_items.pop_front() else {
+                break;
+            };
             let tag = tags.get(layer.kind(it.role));
             let s = b.iter_at_offset(it.range.start as i32);
             let e = b.iter_at_offset(it.range.end as i32);
@@ -1102,6 +1232,12 @@ impl MarkdownView {
         }
         if formatted {
             let mut eng = self.eng.borrow_mut();
+            eng.catch_up();
+            for (r, kind) in &removed {
+                if matches!(kind, TagKind::Hl(_)) {
+                    eng.lose_highlight(r);
+                }
+            }
             record_removed(&mut eng, removed);
             drop(eng);
             self.overlays_stale_in(None);
@@ -1231,7 +1367,7 @@ impl MarkdownView {
         } else {
             &[Layer::Dim, Layer::Delim]
         };
-        let vis = self.visible_range();
+        let mut queued = false;
         for &layer in layers {
             let follows_reveal = matches!(layer, Layer::Dim | Layer::Delim);
             // Where this layer's target can have changed (`None`: anywhere).
@@ -1255,8 +1391,16 @@ impl MarkdownView {
                 }
                 let slots_full =
                     layer == Layer::Layout && self.with_tags(|t| t.indent_keys().len()) > SLOT_GC;
-                let regions = regions
-                    .filter(|_| !slots_full && !eng.overlay_items.iter().any(|(l, _)| *l == layer));
+                // Queued changes elsewhere stay right; there, they are
+                // superseded.
+                let regions = regions.filter(|v| {
+                    let queued = |r: &CharRange| {
+                        (eng.overlay_items.iter()).any(|(l, it)| {
+                            *l == layer && it.range.start <= r.end && it.range.end >= r.start
+                        })
+                    };
+                    !slots_full && !v.iter().any(queued)
+                });
                 if let Some(regions) = regions {
                     let dirty = eng.doc_dirty.clone();
                     let mut patches = Vec::new();
@@ -1292,8 +1436,8 @@ impl MarkdownView {
             let n: usize = patches.iter().map(|p| p.add.len() + p.remove.len()).sum();
             let now = self.eng.borrow().overlay_tune.unwrap_or(OVERLAY_NOW);
             if n > now && layer != Layer::Dim {
-                self.eng.borrow_mut().load_overlay(layer, patches, &vis);
-                self.schedule_slices();
+                self.eng.borrow_mut().load_overlay(layer, patches);
+                queued = true;
                 continue;
             }
             crate::prof::time(layer.apply_name(), || {
@@ -1303,6 +1447,11 @@ impl MarkdownView {
                     |t, role| t.get(layer.kind(role)),
                 )
             });
+        }
+        if queued {
+            let near = self.work_window();
+            self.eng.borrow_mut().prioritize(&near);
+            self.schedule_slices();
         }
     }
 

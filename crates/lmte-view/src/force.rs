@@ -21,6 +21,21 @@ pub(crate) const HUGE_LINE: usize = 100_000;
 /// A parse slower than this forces Syntax view until the text is replaced.
 pub(crate) const PARSE_BUDGET: Duration = Duration::from_millis(500);
 
+/// Tests: the parse budget in milliseconds. It is wall-clock time, and a
+/// debug build's parse of a 300 KB document on a loaded machine passes
+/// [`PARSE_BUDGET`]; what the budget does is tested by setting this low.
+#[cfg(test)]
+pub(crate) static TEST_PARSE_BUDGET_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(60_000);
+
+/// [`PARSE_BUDGET`]; tests run with [`TEST_PARSE_BUDGET_MS`].
+pub(crate) fn parse_budget() -> Duration {
+    #[cfg(test)]
+    return Duration::from_millis(TEST_PARSE_BUDGET_MS.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(test))]
+    PARSE_BUDGET
+}
+
 /// Size and long-line counts of the buffer text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ContentStats {

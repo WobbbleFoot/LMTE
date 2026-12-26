@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 mod core_bench;
 mod edits;
 mod frame_bench;
+mod highlight;
 mod interaction;
 mod long_lines;
 mod modes;
+mod opening;
 mod overlays;
 mod rendering;
 mod reparse;
@@ -61,6 +63,15 @@ fn temp_dirs_are_removed_after_a_panic() {
     assert!(r.is_err());
     let p = seen.expect("created");
     assert!(!p.exists(), "{} was left behind", p.display());
+}
+
+/// Time this thread was on a CPU, which other processes change little.
+pub(crate) fn cpu_time() -> Duration {
+    // The kernel brings the figure up to date when the thread is scheduled.
+    std::thread::yield_now();
+    let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let ns = s.split(' ').next().and_then(|v| v.parse().ok());
+    Duration::from_nanos(ns.unwrap_or(0))
 }
 
 /// Seeded xorshift64* generator.

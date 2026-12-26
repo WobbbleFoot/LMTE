@@ -17,7 +17,7 @@ fn assert_fresh(f: &Fixture, ctx: &str) {
 
 /// `f` and `fresh` have the same decoration (only the differences are
 /// printed), and `f`'s models equal its buffer.
-fn assert_same(f: &Fixture, fresh: &Fixture, ctx: &str) {
+pub(crate) fn assert_same(f: &Fixture, fresh: &Fixture, ctx: &str) {
     f.assert_model_matches(ctx);
     let (a, z) = (f.decoration(), fresh.decoration());
     if a != z {

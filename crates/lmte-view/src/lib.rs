@@ -23,6 +23,7 @@ mod decor;
 mod engine;
 mod force;
 mod highlight;
+mod hl_inc;
 mod imp;
 mod interact;
 mod layout;
@@ -225,5 +226,12 @@ impl MarkdownView {
     /// a parse of exactly the current text.
     pub fn formatting_settled(&self) -> bool {
         imp::formatting_settled(self)
+    }
+
+    /// How far the formatting of what is on screen is (benchmarks): whether
+    /// its text has all its tags, and whether its code is coloured and its
+    /// tables are aligned too.
+    pub fn visible_progress(&self) -> (bool, bool) {
+        imp::visible_progress(self)
     }
 }

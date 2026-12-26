@@ -448,7 +448,7 @@ fn typing_in_a_large_quote_rediffs_its_part() {
 }
 
 /// Highlight tags in the code blocks as (range, colour, weight, italic).
-fn highlight(f: &Fixture) -> Vec<(CharRange, String, i32, bool)> {
+pub(crate) fn highlight(f: &Fixture) -> Vec<(CharRange, String, i32, bool)> {
     let tags = f.imp().with_tags(|t| t.all());
     let b = f.buf();
     let mut out: Vec<(CharRange, String, i32, bool)> = tags

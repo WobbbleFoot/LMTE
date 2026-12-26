@@ -50,6 +50,10 @@ pub(crate) const SMALL_CHANGE: usize = 64 * 1024;
 /// blocks between them are skipped by hash).
 const REGION_GAP: usize = 8 * 1024;
 
+fn meets(a: &CharRange, b: &CharRange) -> bool {
+    a.start < b.end && a.end > b.start
+}
+
 /// One pending tag change of the main layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Item {
@@ -62,7 +66,33 @@ pub(crate) struct Item {
 #[derive(Clone, Debug)]
 pub(crate) struct HlBlock {
     pub range: CharRange,
+    /// Hash of a small block's text, language and theme, or
+    /// [`HlBlock::OUTDATED`] once an edit touched it: an undo can bring the
+    /// text back, but not its colours.
     pub key: u64,
+    /// Set for a block highlighted in steps ([`crate::hl_inc`]).
+    pub large: Option<Large>,
+}
+
+impl HlBlock {
+    /// The key no text has.
+    pub const OUTDATED: u64 = 0;
+
+    /// The colours are to be looked at again.
+    fn outdate(&mut self) {
+        self.key = Self::OUTDATED;
+        if let Some(l) = &mut self.large {
+            l.done = false;
+        }
+    }
+}
+
+/// The state of a large code block's highlight.
+#[derive(Clone, Debug)]
+pub(crate) struct Large {
+    pub lang: String,
+    /// The colours are complete and no edit touched the block since.
+    pub done: bool,
 }
 
 /// How a table is shown.
@@ -372,6 +402,8 @@ pub(crate) struct Engine {
     pub overlay_items: VecDeque<(Layer, Item)>,
     /// The region the pending items came from.
     pub items_region: Option<CharRange>,
+    /// The text whose work comes first ([`Engine::prioritize`]).
+    pub near: CharRange,
 
     /// Inserted text not yet cleaned of hiding tags.
     pub inserted: Vec<CharRange>,
@@ -383,6 +415,12 @@ pub(crate) struct Engine {
     pub strays: Vec<(CharRange, TagKind)>,
 
     pub hl_blocks: Vec<HlBlock>,
+    /// What the large block's scratch buffer holds of the text.
+    pub hl_built: Option<crate::hl_inc::Built>,
+    /// Text whose highlight tags are to be removed.
+    pub hl_strip: Vec<CharRange>,
+    /// `(doc_gen, log sequence number)` of the last stale-highlight check.
+    pub stale_hl_checked: Option<(u64, u64)>,
     /// Sorted by range start (tables never overlap).
     pub tables: TableStates,
     /// Pad units of anchors that edits deleted (their counts drop).
@@ -421,6 +459,48 @@ impl Engine {
         self.tune = tune;
         self.overlay_tune = overlay_tune;
         self.diff_tune = diff_tune;
+    }
+
+    /// Text inserted where two highlighted ranges meet (a deletion joined
+    /// them) took the colour on both sides of it, but lies in neither: it is
+    /// to be stripped. Text inserted inside one is that block's.
+    fn strip_between(&mut self, mut inserted: Vec<CharRange>) {
+        ranges::normalize(&mut inserted);
+        // Whether a highlighted range ends before it, and one starts after.
+        let mut met = vec![(false, false); inserted.len()];
+        for r in (self.hl_blocks.iter().map(|h| &h.range)).chain(&self.hl_strip) {
+            if r.start < r.end {
+                if let Ok(i) = inserted.binary_search_by_key(&r.end, |x| x.start) {
+                    met[i].0 = true;
+                }
+                if let Ok(i) = inserted.binary_search_by_key(&r.start, |x| x.end) {
+                    met[i].1 = true;
+                }
+            }
+        }
+        let between = inserted.into_iter().zip(met);
+        self.hl_strip
+            .extend(between.filter(|(_, m)| *m == (true, true)).map(|(r, _)| r));
+    }
+
+    /// The highlight tags on `r` are not what they were: a large block
+    /// there is painted again.
+    pub fn lose_highlight(&mut self, r: &CharRange) {
+        if let Some(b) = &mut self.hl_built {
+            b.lose(r);
+        }
+        for h in &mut self.hl_blocks {
+            if h.range.start < r.end && h.range.end > r.start {
+                h.outdate();
+            }
+        }
+    }
+
+    /// Every highlight tag is gone.
+    pub fn forget_highlight(&mut self) {
+        self.hl_blocks.clear();
+        self.hl_built = None;
+        self.hl_strip.clear();
     }
 
     /// Changes larger than this are diffed chunk by chunk.
@@ -511,6 +591,7 @@ impl Engine {
         if let Some(r) = &mut self.items_region {
             *r = m.shrink(r);
         }
+        self.near = m.shrink(&self.near);
         for r in &mut self.inserted {
             *r = m.shrink(r);
         }
@@ -554,7 +635,20 @@ impl Engine {
         }
         let _h = crate::prof::Scope::new("catch_up: hl");
         for h in &mut self.hl_blocks {
+            if m.touched(&(h.range.start.saturating_sub(1)..h.range.end + 1)) {
+                h.outdate();
+            }
             h.range = m.shrink(&h.range);
+        }
+        for r in &mut self.hl_strip {
+            *r = m.shrink(r);
+        }
+        self.hl_strip.retain(|r| r.start < r.end);
+        self.strip_between(m.inserted());
+        if let Some(b) = &mut self.hl_built {
+            for e in edits {
+                b.on_edit(e);
+            }
         }
         drop(_h);
         self.hl_blocks.retain(|h| h.range.start < h.range.end);
@@ -869,8 +963,10 @@ impl Engine {
     /// Queues the whole document: `first` first, then chunks outward from it.
     pub fn queue_all(&mut self, len: usize, first: CharRange) {
         let chunk = self.tune.map_or(CHUNK, |t| t.0.max(1));
-        self.queue.clear();
         let first = first.start.min(len)..first.end.min(len);
+        let first = self.whole_blocks(&first);
+        self.near = first.clone();
+        self.queue.clear();
         if first.start < first.end {
             self.queue.push_back(first.clone());
         }
@@ -945,8 +1041,90 @@ impl Engine {
         (r, cost)
     }
 
-    /// Moves the queued parts of `vis` to the front of the queue.
-    pub fn prioritize(&mut self, vis: &CharRange) {
+    /// Makes `near` the text whose work comes first: moves its part of the
+    /// queue and of the overlay items to their front.
+    pub fn prioritize(&mut self, near: &CharRange) {
+        self.near = self.whole_blocks(near);
+        let near = self.near.clone();
+        self.prioritize_queue(&near);
+        self.prioritize_overlays();
+    }
+
+    /// `r` with the blocks at its ends whole (a diff works on whole blocks,
+    /// and a table is aligned as a whole), unless that makes it much longer.
+    fn whole_blocks(&self, r: &CharRange) -> CharRange {
+        /// Characters a block may add at either end.
+        const MAX: usize = 8 * 1024;
+        let Some(doc) = self.doc.as_ref().filter(|_| self.doc_seq == self.log.seq()) else {
+            return r.clone();
+        };
+        let (lo, hi) = doc.block_bounds(r);
+        let start = if r.start.saturating_sub(lo) <= MAX {
+            lo
+        } else {
+            r.start
+        };
+        let end = if hi.saturating_sub(r.end) <= MAX {
+            hi
+        } else {
+            r.end
+        };
+        start.min(r.start)..end.max(r.end)
+    }
+
+    /// Moves the overlay items that meet [`Engine::near`] before the others;
+    /// both parts keep their order. The ranges of a layer's items with one
+    /// role are disjoint, so the order does not change what they give.
+    pub fn prioritize_overlays(&mut self) {
+        let near = &self.near;
+        let is_near = |(_, it): &(Layer, Item)| meets(&it.range, near);
+        // Nothing to move in most calls: a walk that finds no near item
+        // after a far one costs a fifth of a rebuild.
+        let first_far = self.overlay_items.iter().position(|x| !is_near(x));
+        let Some(first_far) = first_far else { return };
+        if !self.overlay_items.range(first_far..).any(is_near) {
+            return;
+        }
+        let (mut front, far): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.overlay_items)
+            .into_iter()
+            .partition(is_near);
+        front.extend(far);
+        self.overlay_items = front;
+    }
+
+    /// Tag work of the main layer waits in [`Engine::near`]. (The items of
+    /// a patch can start before the text the patch was made for, so where
+    /// they came from counts.)
+    pub fn near_main_work(&self) -> bool {
+        self.full_diff
+            || (!self.items.is_empty()
+                && self
+                    .items_region
+                    .as_ref()
+                    .is_none_or(|r| meets(r, &self.near)))
+            || self.queue.front().is_some_and(|r| meets(r, &self.near))
+    }
+
+    /// Overlay work waits in [`Engine::near`].
+    pub fn near_overlay_work(&self) -> bool {
+        (self.overlay_items.front()).is_some_and(|(_, it)| meets(&it.range, &self.near))
+    }
+
+    /// The colours of the code block `content` are in place as far as `to`.
+    pub fn coloured(&self, content: &CharRange, to: usize) -> bool {
+        self.hl_blocks.iter().any(|h| {
+            h.range == *content
+                && match &h.large {
+                    None => h.key != HlBlock::OUTDATED,
+                    Some(l) if l.done => true,
+                    Some(_) => self.hl_built.as_ref().is_some_and(|b| {
+                        b.start == content.start && b.whole() && b.end >= to.min(content.end)
+                    }),
+                }
+        })
+    }
+
+    fn prioritize_queue(&mut self, vis: &CharRange) {
         if vis.start >= vis.end || self.queue.is_empty() {
             return;
         }
@@ -1017,9 +1195,9 @@ impl Engine {
         !self.overlay_items.is_empty()
     }
 
-    /// Queues `patches` of `layer` for sliced application: items meeting
-    /// `vis` first, each part in document order.
-    pub fn load_overlay(&mut self, layer: Layer, patches: Vec<BlockPatch>, vis: &CharRange) {
+    /// Queues `patches` of `layer` for sliced application, in document order
+    /// ([`Engine::prioritize`] then moves those near the screen first).
+    pub fn load_overlay(&mut self, layer: Layer, patches: Vec<BlockPatch>) {
         let mut v: Vec<Item> = Vec::new();
         for p in patches {
             v.extend(p.remove.into_iter().map(|(range, role)| Item {
@@ -1033,13 +1211,9 @@ impl Engine {
                 role,
             }));
         }
-        let (mut near, mut far): (Vec<Item>, Vec<Item>) = v
-            .into_iter()
-            .partition(|it| it.range.start < vis.end && it.range.end > vis.start);
-        near.sort_by_key(|it| (it.range.start, it.range.end));
-        far.sort_by_key(|it| (it.range.start, it.range.end));
+        v.sort_by_key(|it| (it.range.start, it.range.end));
         self.overlay_items
-            .extend(near.into_iter().chain(far).map(|it| (layer, it)));
+            .extend(v.into_iter().map(|it| (layer, it)));
     }
 
     // ------------------------------------------------------------ reveal
@@ -1967,6 +2141,34 @@ mod tests {
     }
 
     #[test]
+    fn overlay_items_near_the_window_come_first_in_their_order() {
+        let mut rng = Rng(0x0EA2);
+        for _ in 0..200 {
+            let mut e = Engine::default();
+            let layers = [Layer::Mono, Layer::Delim, Layer::Layout];
+            for _ in 0..rng.below(60) {
+                let s = rng.below(1000);
+                let it = Item {
+                    add: rng.below(2) == 0,
+                    range: s..s + 1 + rng.below(80),
+                    role: Role::TableRow,
+                };
+                e.overlay_items.push_back((layers[rng.below(3)], it));
+            }
+            let before: Vec<_> = e.overlay_items.iter().cloned().collect();
+            let a = rng.below(1000);
+            let near = a..a + rng.below(300);
+            e.prioritize(&near);
+            let (mut want, far): (Vec<_>, Vec<_>) = before
+                .into_iter()
+                .partition(|(_, it)| meets(&it.range, &near));
+            assert_eq!(e.near_overlay_work(), !want.is_empty());
+            want.extend(far);
+            assert!(e.overlay_items.iter().eq(want.iter()), "near {near:?}");
+        }
+    }
+
+    #[test]
     fn prioritize_splits_and_moves() {
         let mut e = Engine {
             queue: vec![0..100, 100..200, 200..300].into(),
@@ -2085,6 +2287,7 @@ mod tests {
                 .map(|k| HlBlock {
                     range: r(rng),
                     key: k,
+                    large: None,
                 })
                 .collect(),
             tables: TableStates {

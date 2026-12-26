@@ -32,8 +32,10 @@
 //! formatting from a parse of exactly the current text).
 //!
 //! `LMTE_BENCH_OPEN=<file>`: opens the file and reports the time to the first
-//! painted frame showing it, the time until the view is settled (Formatted
-//! view only), the longest main-thread stall while that happens (a 5 ms
+//! painted frame showing it, the times until what is on screen has its tags,
+//! until its code is coloured and its tables are aligned too, and until the
+//! view is settled (Formatted view only; the main thread's CPU time up to each
+//! as well), the longest main-thread stall while that happens (a 5 ms
 //! heartbeat timer), the frame latency of jumping to the middle and the end,
 //! and the frame latency of typing 30 characters at 30 per second at the top.
 
@@ -657,18 +659,53 @@ async fn open_bench(path: PathBuf) -> Result<(), String> {
         b.borrow_mut().push(Instant::now());
         glib::ControlFlow::Continue
     });
+    // This thread's time on a CPU: a busy machine stretches it far less.
+    let cpu = || {
+        // (The kernel brings the figure up to date when it schedules.)
+        std::thread::yield_now();
+        let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        s.split(' ')
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(0.0, |ns| ns as f64 / 1e6)
+    };
+    let c0 = cpu();
     let t0 = Instant::now();
+    lmte_view::bench::take_timeline();
     let tab = open(&w, path).await?;
     let shown = Instant::now();
+    // When what is on screen had its tags, and its colours and pads too.
+    type At = Rc<std::cell::Cell<Option<(Instant, f64)>>>;
+    let (tagged, formatted): (At, At) = Default::default();
+    {
+        let (tab, tagged, formatted) = (tab.clone(), tagged.clone(), formatted.clone());
+        glib::timeout_add_local(Duration::from_millis(1), move || {
+            let (tags, all) = tab.view().visible_progress();
+            let now = Instant::now();
+            if tags && tagged.get().is_none() {
+                tagged.set(Some((now, cpu() - c0)));
+            }
+            if all {
+                formatted.set(Some((now, cpu() - c0)));
+            }
+            if all || now - t0 > Duration::from_secs(60) {
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     let first = wait_paint_after(shown, Duration::from_secs(30))
         .await
         .ok_or("no frame after opening")?;
+    let first_cpu = cpu() - c0;
     let mode = tab.view().mode();
     let settled = if mode == lmte_view::ViewMode::Formatted {
         wait_settled(&tab, Duration::from_secs(60)).await
     } else {
         None
     };
+    let settled_cpu = cpu() - c0;
+    let work = lmte_view::bench::take_timeline();
     // Some time for GTK's background line validation after the paint.
     sleep(Duration::from_secs(2)).await;
     let stall = {
@@ -681,17 +718,38 @@ async fn open_bench(path: PathBuf) -> Result<(), String> {
         }
         longest
     };
+    let at = |x: &At| {
+        x.get()
+            .map_or("-".into(), |s| format!("{:.1}", ms(s.0 - t0)))
+    };
+    let at_cpu = |x: &At| x.get().map_or("-".into(), |s| format!("{:.1}", s.1));
     say(&format!(
-        "open chars={} lines={} mode={mode:?} forced={:?} load_ms={:.1} first_paint_ms={:.1} settled_ms={} longest_stall_ms={:.1} renderer={}",
+        "open chars={} lines={} mode={mode:?} forced={:?} load_ms={:.1} first_paint_ms={:.1} visible_tagged_ms={} visible_formatted_ms={} settled_ms={} longest_stall_ms={:.1} renderer={}",
         tab.view().buffer().char_count(),
         tab.view().buffer().line_count(),
         tab.view().forced(),
         ms(shown - t0),
         ms(first - t0),
+        at(&tagged),
+        at(&formatted),
         settled.map_or("-".into(), |s| format!("{:.1}", ms(s - t0))),
         ms(stall),
         crate::trace::renderer_name(w.win.upcast_ref())
     ));
+    say(&format!(
+        "open_cpu first_paint_ms={first_cpu:.1} visible_tagged_ms={} visible_formatted_ms={} settled_ms={settled_cpu:.1}",
+        at_cpu(&tagged),
+        at_cpu(&formatted)
+    ));
+    let mut line = String::new();
+    for kind in ["slices", "near post", "post"] {
+        let v: Vec<f64> = (work.iter().filter(|w| w.0 == kind))
+            .map(|w| ms(w.2))
+            .collect();
+        let over = v.iter().filter(|d| **d > 8.5).count();
+        let _ = write!(line, " {} over_8_5={over}", stat_line(kind, &v));
+    }
+    say(&format!("open_work{line}"));
     // Jumps: middle and end of the document.
     let adj = tab.scroller().vadjustment();
     for (name, frac) in [("middle", 0.5), ("end", 1.0)] {
