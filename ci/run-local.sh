@@ -25,8 +25,12 @@ cargo fmt --all -- --check
 step "cargo clippy (workspace, all targets, -D warnings)"
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
-step "cargo test (workspace)"
-cargo test --offline --locked --workspace
+step "cargo test (workspace; lmte-view's unit tests follow)"
+cargo test --offline --locked --workspace --exclude lmte-view
+cargo test --offline --locked -p lmte-view --doc
+
+step "lmte-view tests, several at a time"
+ci/test-view.sh
 
 if [ -z "${LMTE_CI_SKIP_DATA:-}" ]; then
     step "data files"
