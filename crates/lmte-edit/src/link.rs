@@ -1,6 +1,6 @@
 //! Link dialog support: finding the link at the caret and writing `[text](url)`.
 
-use crate::doc::{Doc, NodeKind};
+use crate::doc::{Doc, Node, NodeKind};
 use crate::text::{Bias, CharIndex, Edits, escaping_backslash_before};
 use crate::{EditResult, Selection};
 use lmte_model::CharRange;
@@ -30,10 +30,7 @@ pub(crate) fn link_at(text: &str, caret: usize) -> Option<(CharRange, String, St
         let NodeKind::Link { ty, dest, .. } = &n.kind else {
             unreachable!()
         };
-        let label = n
-            .inner
-            .clone()
-            .map_or(String::new(), |i| text[i].to_string());
+        let label = source_of(text, n).map_or(String::new(), |i| text[i].to_string());
         let url = if *ty == LinkType::Email && !dest.to_ascii_lowercase().starts_with("mailto:") {
             format!("mailto:{dest}")
         } else {
@@ -44,6 +41,16 @@ pub(crate) fn link_at(text: &str, caret: usize) -> Option<(CharRange, String, St
     let (r, url) = bare_url_at(&doc, p)?;
     let label = text[r.clone()].to_string();
     Some((to_chars(r), label, url))
+}
+
+/// The text of link `n` as written. The parser's first piece of it starts after
+/// an escaping backslash.
+fn source_of(text: &str, n: &Node) -> Option<Range<usize>> {
+    let mut r = n.inner.clone()?;
+    if escaping_backslash_before(text, r.start) {
+        r.start -= 1;
+    }
+    Some(r)
 }
 
 /// A bare `http://`, `https://` or `www.` URL around byte `p`, outside code,
@@ -286,7 +293,7 @@ pub(crate) fn insert_link(
     // An unchanged text stays exactly as written: it already works as link text.
     let source = node
         .filter(|n| !n.is_atomic())
-        .and_then(|n| n.inner.clone())
+        .and_then(|n| source_of(text, n))
         .map(|i| &text[i])
         .filter(|old| one_line(old) == label);
     let label_source = source.map_or_else(|| escape_label(&label), str::to_string);

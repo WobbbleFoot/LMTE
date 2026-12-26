@@ -53,6 +53,11 @@ fn a_new_address_keeps_images_and_code_in_the_text() {
         ("![CI](https://img.example/a.svg)", "https://ci.example"),
         ("`arr[0]`", "u"),
         ("a [b] <i title=\"[\">c</i>", "u"),
+        // An escape at the very start is part of the text too.
+        ("\\[1\\]", "u"),
+        ("\\]", "u"),
+        ("\\*a", "u"),
+        ("\\\\", "u"),
     ] {
         let text = format!("x [{label}]({dest}) y");
         let (range, l, _) = link_at(&text, 3).unwrap();
