@@ -31,9 +31,24 @@
 //! | `scroll <pos>` | scroll pos to the top of the view |
 //! | `toggle-view`, `zoom-in`, `zoom-out`, `zoom-reset` | status-bar toggle, View > Zoom |
 //! | `theme light\|dark\|system` | the Settings page theme dropdown |
+//! | `expect-theme light\|dark` | fails unless LMTE's effective theme is this (waits up to 5 s) |
 //! | `settings show\|hide` | the Settings button |
 //! | `action <name> [int\|string]` | activate `win.*` / `app.*` |
 //! | `save`, `save-as <path>`, `new-tab`, `tab <index>`, `close-tab` | File menu / tab strip |
+//! | `focus [text\|other]` | which widget has the keyboard focus; `text` fails unless it is the shown tab's text, `other` fails when it is any text view |
+//! | `type-focused <text>` | type into the text view that has the keyboard focus, as a key press would |
+//! | `find-enter <text>` | fill in the Find box and press Enter at once, before its search delay has passed |
+//! | `find-type <text>` / `find-text <text>` | type into the Find box, which gets the focus / fails unless the box holds this |
+//! | `replace-with <text>` | fill in the Replace with box |
+//! | `focus-text` | give the shown text the keyboard focus |
+//! | `stall <ms> <command>` | run a command; fails when it held the main thread longer than this |
+//! | `selected <text>` | fails unless exactly this is selected |
+//! | `replace-one` | the find bar's Replace button |
+//! | `match-count <text>` | fails unless the find bar's counter shows this (waits up to 30 s) |
+//! | `expect-tabs <n>` | fails unless the window has n tabs |
+//! | `expect-notice <text>` | fails unless a shown notice bar contains the text (`none`: no notice may be shown) |
+//! | `exit-app` | end the application as a session manager does, without File > Exit |
+//! | `sh <command>` | run a shell command and wait for it (to break files on purpose) |
 //! | `tabs` | list the window's tabs: title (`*` active), whether its text is loaded, modified, draft |
 //! | `drop <uri-list>` | what dropping that `text/uri-list` does (`\r\n` escapes) |
 //! | `window <index>` | act on that window from now on (it is not focused) |
@@ -415,6 +430,10 @@ async fn step(cmd: &str, rest: &str) -> Step {
         }
         "mark" | "screenshot-marker" => mark(rest).await,
         "quit" => Ok(Flow::Quit),
+        "exit-app" => {
+            shell().app.quit();
+            ok()
+        }
         "open" => open(rest, true).await,
         "open-nowait" => open(rest, false).await,
         "open-start" => {
@@ -488,6 +507,10 @@ async fn step(cmd: &str, rest: &str) -> Step {
                 automation::tag_details(t.view(), p).join(" ")
             ))
         }
+        "scroll" if tab()?.1.following_caret() => {
+            tab()?.1.user_scrolls();
+            Box::pin(step(cmd, rest)).await
+        }
         "scroll" if rest == "top" => {
             // The very top, top margin included (a scroll to offset 0 puts
             // the first line's top at the window's edge).
@@ -523,6 +546,16 @@ async fn step(cmd: &str, rest: &str) -> Step {
                 other => return Err(format!("unknown theme {other:?}")),
             };
             window()?.automation_select_theme(theme);
+            ok()
+        }
+        "expect-theme" => {
+            let start = Instant::now();
+            while shell().is_dark() != (rest == "dark") {
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err(format!("dark={}", shell().is_dark()));
+                }
+                sleep(20).await;
+            }
             ok()
         }
         "settings" => {
@@ -592,11 +625,144 @@ async fn step(cmd: &str, rest: &str) -> Step {
                 .get(i)
                 .cloned()
                 .ok_or_else(|| format!("no tab {i}"))?;
-            w.activate_tab(&t);
-            // Like a click on the tab: a restored tab asking about a long
-            // line has no text to focus yet.
-            t.focus_text();
+            w.tab_clicked(&t);
             ok()
+        }
+        "focus" => {
+            let w = window()?;
+            let focus = gtk::prelude::GtkWindowExt::focus(&w.win);
+            let shown = w
+                .active_tab()
+                .and_then(|t| t.loaded_view().cloned())
+                .is_some_and(|v| focus.as_ref() == Some(v.upcast_ref()));
+            let any = focus.as_ref().is_some_and(|f| f.is::<gtk::TextView>());
+            let name = focus.map_or("nothing".into(), |f| f.type_().name().to_owned());
+            match rest {
+                "text" if !shown => Err(format!("the shown text has no focus: {name}")),
+                "other" if any => Err(format!("a text view has the focus: {name}")),
+                "" | "text" | "other" => ok_with(format!("{name} shown_text={shown}")),
+                _ => Err(format!("focus [text|other], not {rest:?}")),
+            }
+        }
+        "type-focused" => {
+            let w = window()?;
+            let view = gtk::prelude::GtkWindowExt::focus(&w.win)
+                .and_downcast::<lmte_view::MarkdownView>()
+                .ok_or("no text view has the focus")?;
+            automation::type_text(&view, &unescape(rest));
+            ok()
+        }
+        "find-enter" => {
+            let w = window()?;
+            activate(&w.win, "win.find", None)?;
+            let entry = &w.find_bar().find_entry;
+            entry.set_text(rest);
+            entry.emit_activate();
+            ok()
+        }
+        "find-type" => {
+            let w = window()?;
+            let entry = &w.find_bar().find_entry;
+            entry.grab_focus();
+            entry.set_text(rest);
+            ok()
+        }
+        "find-text" => {
+            let got = window()?.find_bar().find_entry.text();
+            if got == rest {
+                ok()
+            } else {
+                Err(format!("the Find box holds {got:?}"))
+            }
+        }
+        "replace-with" => {
+            window()?.find_bar().replace_entry.set_text(rest);
+            ok()
+        }
+        "focus-text" => {
+            tab()?.1.focus_text();
+            ok()
+        }
+        "stall" => {
+            let (ms, rest) = rest.split_once(' ').ok_or("stall <ms> <command>")?;
+            let limit: f64 = ms.parse().map_err(|_| format!("bad stall {ms:?}"))?;
+            let (cmd, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+            let start = Instant::now();
+            Box::pin(step(cmd, rest)).await?;
+            let took = start.elapsed().as_secs_f64() * 1000.0;
+            if took <= limit {
+                ok_with(format!("{took:.0} ms"))
+            } else {
+                Err(format!("held the main thread for {took:.0} ms"))
+            }
+        }
+        "selected" => {
+            let (_, t) = tab()?;
+            let got = crate::editing::selected_text(t.view());
+            if got == unescape(rest) {
+                ok()
+            } else {
+                Err(format!("selected {got:?}"))
+            }
+        }
+        "replace-one" => {
+            window()?.replace_one();
+            ok()
+        }
+        "match-count" => {
+            let w = window()?;
+            let start = Instant::now();
+            loop {
+                let got = w.find_bar().count_text();
+                if got == rest {
+                    return ok();
+                }
+                if start.elapsed() > Duration::from_secs(30) {
+                    return Err(format!("the counter shows {got:?}"));
+                }
+                sleep(20).await;
+            }
+        }
+        "expect-tabs" => {
+            let n = window()?.tabs().len();
+            if n.to_string() == rest {
+                ok()
+            } else {
+                Err(format!("{n} tabs"))
+            }
+        }
+        "expect-notice" => {
+            let shown = notices(window()?.win.upcast_ref());
+            let good = if rest == "none" {
+                shown.is_empty()
+            } else {
+                shown.iter().any(|n| n.contains(rest))
+            };
+            if good {
+                ok_with(format!("{shown:?}"))
+            } else {
+                Err(format!("notices: {shown:?}"))
+            }
+        }
+        "sh" => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let command = rest.to_owned();
+            std::thread::spawn(move || {
+                let _ = tx.send(
+                    std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(command)
+                        .status(),
+                );
+            });
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(s)) if s.success() => return ok(),
+                    Ok(other) => return Err(format!("{other:?}")),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => sleep(5).await,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
         }
         "tabs" => {
             let w = window()?;
@@ -812,6 +978,25 @@ async fn step(cmd: &str, rest: &str) -> Step {
         }
         other => Err(format!("unknown command {other:?}")),
     }
+}
+
+/// The texts of the notice bars shown in `w`.
+fn notices(w: &gtk::Widget) -> Vec<String> {
+    let mut out = Vec::new();
+    if w.has_css_class("lmte-notice") {
+        if w.is_mapped()
+            && let Some(l) = w.first_child().and_downcast::<gtk::Label>()
+        {
+            out.push(l.text().to_string());
+        }
+        return out;
+    }
+    let mut c = w.first_child();
+    while let Some(child) = c {
+        out.extend(notices(&child));
+        c = child.next_sibling();
+    }
+    out
 }
 
 /// Every shown toplevel (LMTE windows, alerts, dialogs) with the text of its

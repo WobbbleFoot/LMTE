@@ -26,12 +26,18 @@
 # Environment: LMTE_BIN (default target/debug/lmte), TIMEOUT (seconds, 120),
 # SIZE (logical monitor size, 1280x860), SCALE (1; 1.25, 1.5 and 2 work),
 # RENDERER (sets GSK_RENDERER for lmte, e.g. cairo or vulkan; default unset),
+# SCHEME=dark (what OUTDIR/scheme starts with),
 # KEEP_ENV=1 (keep the last run's settings and session), NO_OPENER=1 (no
 # application at all for http, https and mailto), LMTE_ENV (extra
 # VAR=VALUE words for lmte), FAKE_PORTAL=1 (ci/fake-portal.py answers
 # org.freedesktop.portal.OpenURI on the private bus and logs each call in
 # OUTDIR/portal.txt; with LMTE_ENV=LMTE_TEST_PORTAL=1 a debug build sends
-# links there as it does inside Flatpak). See ci/headless-lib.sh.
+# links there as it does inside Flatpak; `dark` or `light` written to
+# OUTDIR/scheme is the desktop's colour scheme then), FAKE_SESSION=1
+# (ci/fake-session.py plays logind and the Inhibit portal on the private
+# bus: commands in OUTDIR/session-commands, log in
+# OUTDIR/session.log; LMTE then uses its normal application id and the state
+# folder env/state/lmte, all still private). See ci/headless-lib.sh.
 set -u
 
 SCRIPT=$1
@@ -49,7 +55,9 @@ hl_mode >/dev/null || { echo "SIZE times SCALE must be whole pixels" >&2; exit 2
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-rm -rf "$OUT/fixtures" "$OUT/generated" "$OUT/opened.txt" "$OUT/portal.txt" "$OUT/status.txt"
+rm -rf "$OUT/fixtures" "$OUT/generated" "$OUT/opened.txt" "$OUT/portal.txt" "$OUT/status.txt" \
+    "$OUT/scheme" "$OUT/session-commands" "$OUT/session.log"
+[ -n "${SCHEME:-}" ] && echo "$SCHEME" > "$OUT/scheme"
 hl_env "$OUT" || exit 2
 hl_bus_conf "$OUT" || exit 2
 trap hl_bus_cleanup EXIT
@@ -73,7 +81,7 @@ cat > "$OUT/session.sh" <<EOS
 . "$ROOT/ci/headless-lib.sh"
 hl_mutter_start "$OUT" "$NAME" || exit 2
 if [ -n "${FAKE_PORTAL:-}" ]; then
-    python3 -I "$ROOT/ci/fake-portal.py" "$OUT/portal.txt" &
+    python3 -I "$ROOT/ci/fake-portal.py" "$OUT/portal.txt" "$OUT/scheme" &
     portal=\$!
     for _ in \$(seq 100); do
         gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \\
@@ -82,13 +90,33 @@ if [ -n "${FAKE_PORTAL:-}" ]; then
         sleep 0.05
     done
 fi
+if [ -n "${FAKE_SESSION:-}" ]; then
+    python3 -I "$ROOT/ci/fake-session.py" "$OUT/session-commands" "$OUT/session.log" \\
+        "$OUT/env/state/lmte" &
+    fakesession=\$!
+    for _ in \$(seq 100); do
+        gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \\
+            --method org.freedesktop.DBus.NameHasOwner org.freedesktop.portal.Desktop 2>/dev/null |
+            grep -q true && break
+        sleep 0.05
+    done
+    export DBUS_SYSTEM_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS
+fi
 . "$OUT/env/env.sh"
 ${RENDERER:+export GSK_RENDERER=$RENDERER}
 mapfile -d '' args < "$OUT/args.txt"
-WAYLAND_DISPLAY=$NAME GDK_BACKEND=wayland LMTE_TEST_INSTANCE=1 GTK_A11Y=none \\
+# GTK watches the session only for the normal, single instance; its
+# bus, home and state folder are the private ones here.
+if [ -n "${FAKE_SESSION:-}" ]; then
+    export GDK_DEBUG=portals # GTK asks the portal, as it does inside Flatpak
+else
+    export LMTE_TEST_INSTANCE=1
+fi
+WAYLAND_DISPLAY=$NAME GDK_BACKEND=wayland GTK_A11Y=none \\
     LMTE_SELFTEST="$OUT/script.txt" ${LMTE_ENV:-} timeout $TIMEOUT "$BIN" "\${args[@]}" > "$OUT/out.log" 2>&1
 echo \$? > "$OUT/status.txt"
 [ -n "\${portal:-}" ] && kill "\$portal" 2>/dev/null
+[ -n "\${fakesession:-}" ] && kill "\$fakesession" 2>/dev/null
 hl_mutter_stop
 EOS
 chmod +x "$OUT/session.sh"

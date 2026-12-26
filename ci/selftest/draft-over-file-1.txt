@@ -1,0 +1,13 @@
+# Part 1 of 2 (part 2 runs with KEEP_ENV=1 and the same OUTDIR): two files
+# with unsaved changes. While LMTE is closed, one gets a NUL byte and the
+# other, UTF-16 with CRLF, is not there when LMTE starts.
+sh printf 'first\n' > @OUT@/nul.md; printf 'one\r\ntwo\r\n' | iconv -t UTF-16LE | (printf '\377\376'; cat) > @OUT@/wide.md
+open @OUT@/nul.md
+caret 0
+type my-
+open @OUT@/wide.md
+caret 0
+type my-
+wait 3000
+sh printf 'a\0b\n' > @OUT@/nul.md; mv @OUT@/wide.md @OUT@/wide.away
+quit

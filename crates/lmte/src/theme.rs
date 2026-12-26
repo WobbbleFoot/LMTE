@@ -7,9 +7,13 @@
 //! Theme: Light and Dark set GTK's own colour scheme to match. System
 //! reads `org.gnome.desktop.interface color-scheme` through `gio::Settings`
 //! when that schema is installed (and follows its changes), and is light
-//! otherwise. GTK's own widgets are switched with [`set_gtk_scheme`]:
+//! otherwise. Inside Flatpak that schema only has its default, so there the
+//! desktop's settings portal says ([`SandboxScheme`]). GTK's own widgets are switched with [`set_gtk_scheme`]:
 //! `gtk-interface-color-scheme` when the running GTK (4.20+) has it, found by
 //! name at run time, else the 4.18 `gtk-application-prefer-dark-theme`.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -95,6 +99,76 @@ pub fn system_prefers_dark(settings: Option<&gio::Settings>) -> bool {
     settings.is_some_and(|s| s.string("color-scheme") == "prefer-dark")
 }
 
+/// The desktop's colour scheme inside a Flatpak sandbox. GTK (4.20 and later;
+/// the runtime has it) has read it from the settings portal by the time LMTE
+/// starts; the portal's signal says when it changes. Nothing here waits.
+pub struct SandboxScheme {
+    dark: Rc<Cell<bool>>,
+    _subscription: Rc<RefCell<Option<gio::SignalSubscription>>>,
+}
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_SETTINGS: &str = "org.freedesktop.portal.Settings";
+
+impl SandboxScheme {
+    /// Call before [`set_gtk_scheme`] writes GTK's setting. `on_change` runs
+    /// after each change.
+    pub fn watch(settings: &gtk::Settings, on_change: impl Fn() + 'static) -> Self {
+        let this = Self {
+            dark: Rc::new(Cell::new(gtk_scheme(settings).is_some_and(|n| n == "dark"))),
+            _subscription: Rc::default(),
+        };
+        let dark = this.dark.clone();
+        let slot = Rc::downgrade(&this._subscription);
+        glib::spawn_future_local(async move {
+            let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await else {
+                return;
+            };
+            let Some(slot) = slot.upgrade() else { return };
+            *slot.borrow_mut() = Some(bus.subscribe_to_signal(
+                Some(PORTAL),
+                Some(PORTAL_SETTINGS),
+                Some("SettingChanged"),
+                Some(PORTAL_PATH),
+                Some(PORTAL_NAMESPACE),
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    if let Some(now) = portal_scheme_is_dark(signal.parameters)
+                        && dark.replace(now) != now
+                    {
+                        on_change();
+                    }
+                },
+            ));
+        });
+        this
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.dark.get()
+    }
+}
+
+const PORTAL_NAMESPACE: &str = "org.freedesktop.appearance";
+
+/// The scheme in a `SettingChanged(namespace, key, value)` of the settings
+/// portal; `None` when it is about something else. 1 is dark, 2 light, and 0
+/// no preference.
+pub fn portal_scheme_is_dark(parameters: &glib::Variant) -> Option<bool> {
+    let (namespace, key, value) = parameters.get::<(String, String, glib::Variant)>()?;
+    if namespace != PORTAL_NAMESPACE || key != "color-scheme" {
+        return None;
+    }
+    value.get::<u32>().map(|v| v == 1)
+}
+
+/// The value of `gtk-interface-color-scheme`, when this GTK has it.
+fn gtk_scheme(settings: &gtk::Settings) -> Option<String> {
+    settings.find_property(SCHEME)?;
+    glib::EnumValue::from_value(&settings.property_value(SCHEME)).map(|(_, v)| v.nick().to_owned())
+}
+
 /// Loads the CSS for `dark` into `provider` and sets GTK's own colour scheme
 /// to match, so GTK-drawn parts (window controls, menus, dialogs, entries)
 /// never come out dark on LMTE's light chrome or the other way round.
@@ -122,9 +196,7 @@ pub fn set_gtk_scheme(settings: &gtk::Settings, dark: bool) -> &'static str {
         && let Some(class) = glib::EnumClass::with_type(pspec.value_type())
         && let Some(value) = class.to_value_by_nick(if dark { "dark" } else { "light" })
     {
-        let current = glib::EnumValue::from_value(&settings.property_value(SCHEME))
-            .map(|(_, v)| v.nick().to_owned());
-        if !current.is_some_and(|nick| scheme_matches(&nick, dark)) {
+        if !gtk_scheme(settings).is_some_and(|nick| scheme_matches(&nick, dark)) {
             settings.set_property_from_value(SCHEME, &value);
         }
         // A dark preference left over from an older run would win over it.
@@ -167,6 +239,24 @@ pub fn follow_gtk_scheme(
     }))
 }
 
+/// Turns GTK's animations off for LMTE's own windows and keeps them off when
+/// the desktop's setting changes later (DESIGN.md "Motion"). Called before
+/// any window exists: a scrolled window reads the setting when it is mapped.
+pub fn animations_off(settings: &gtk::Settings) -> glib::SignalHandlerId {
+    settings.set_gtk_enable_animations(false);
+    settings.connect_gtk_enable_animations_notify(|s| {
+        if s.is_gtk_enable_animations() {
+            s.set_gtk_enable_animations(false);
+        }
+    })
+}
+
+/// `LMTE_ANIMATIONS=1` leaves the desktop's setting alone, so ci/bench.sh can
+/// compare both with one binary; only a test instance reads it.
+pub fn keep_animations(test_instance: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    test_instance && value.is_some_and(|v| v == "1")
+}
+
 /// The find bar's match highlight: the `search-match` style of the scheme
 /// Syntax view uses (Adwaita or Adwaita-dark, DESIGN.md), falling back to
 /// GtkSourceView's classic schemes. Formatted view and Plain mode give the
@@ -207,8 +297,28 @@ pub fn install_provider(provider: &gtk::CssProvider) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-    use std::rc::Rc;
+
+    #[test]
+    fn the_portal_scheme_is_read() {
+        let p = |ns: &str, key: &str, v: glib::Variant| {
+            portal_scheme_is_dark(&(ns, key, v).to_variant())
+        };
+        let ns = "org.freedesktop.appearance";
+        assert_eq!(p(ns, "color-scheme", 1u32.to_variant()), Some(true));
+        assert_eq!(p(ns, "color-scheme", 0u32.to_variant()), Some(false));
+        assert_eq!(p(ns, "color-scheme", 2u32.to_variant()), Some(false));
+        assert_eq!(p(ns, "color-scheme", "dark".to_variant()), None);
+        assert_eq!(p(ns, "contrast", 1u32.to_variant()), None);
+        assert_eq!(
+            p(
+                "org.gnome.desktop.interface",
+                "color-scheme",
+                1u32.to_variant()
+            ),
+            None
+        );
+        assert_eq!(portal_scheme_is_dark(&1u32.to_variant()), None);
+    }
 
     #[test]
     fn every_token_is_known_and_replaced() {
@@ -472,6 +582,33 @@ mod tests {
             settings.disconnect(id);
             settings.set_property_from_value(SCHEME, &before);
         });
+    }
+
+    /// Animations are off, and stay off when the setting changes. Needs a
+    /// display.
+    #[test]
+    fn animations_stay_off() {
+        gtk::test_synced(|| {
+            let settings = gtk::Settings::default().expect("a display");
+            let before = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            let id = animations_off(&settings);
+            assert!(!settings.is_gtk_enable_animations());
+            settings.set_gtk_enable_animations(true);
+            assert!(!settings.is_gtk_enable_animations());
+            settings.disconnect(id);
+            settings.set_gtk_enable_animations(before);
+        });
+    }
+
+    #[test]
+    fn only_a_test_instance_can_keep_animations() {
+        let v = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert!(keep_animations(true, v("1")));
+        assert!(!keep_animations(false, v("1")));
+        assert!(!keep_animations(true, v("0")));
+        assert!(!keep_animations(true, v("")));
+        assert!(!keep_animations(true, None));
     }
 
     /// Both themes have a visible match style, and they differ (a light

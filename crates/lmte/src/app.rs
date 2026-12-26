@@ -28,7 +28,11 @@ pub const TEST_ENV: &str = "LMTE_TEST_INSTANCE";
 /// Drafts are written this long after the last edit ...
 pub const DRAFT_DELAY: Duration = Duration::from_secs(2);
 /// ... and at least this often while editing continues.
-pub const DRAFT_MAX_INTERVAL: Duration = Duration::from_secs(30);
+pub const DRAFT_MAX_INTERVAL: Duration = Duration::from_secs(5);
+/// ... or this often in a long text, whose copy takes longer.
+pub const DRAFT_MAX_INTERVAL_LONG: Duration = Duration::from_secs(30);
+/// Texts of more characters than this are long (1 MB takes about 10 ms to copy).
+const DRAFT_LONG_CHARS: i32 = 512 * 1024;
 /// The line-ending label is re-measured this long after the last edit.
 const EOL_REFRESH_DELAY: Duration = Duration::from_millis(1500);
 /// Buffers larger than this keep the line-ending label from open/save only
@@ -57,6 +61,38 @@ pub fn app_id_and_flags(test: bool) -> (&'static str, gio::ApplicationFlags) {
     } else {
         (APP_ID, gio::ApplicationFlags::HANDLES_OPEN)
     }
+}
+
+/// How long editing without a pause can go on before a draft is written.
+fn draft_max_interval(chars: i32) -> Duration {
+    if chars > DRAFT_LONG_CHARS {
+        DRAFT_MAX_INTERVAL_LONG
+    } else {
+        DRAFT_MAX_INTERVAL
+    }
+}
+
+/// Opens the session folder for this process alone. Two LMTEs would write
+/// one session file and delete each other's drafts; D-Bus keeps LMTE to one
+/// process, but there may be no session bus. Where no lock can be had (a full
+/// or read-only disk, a file system without locks) the session still opens:
+/// its drafts must come back.
+fn open_store(state_dir: &Path) -> std::io::Result<(SessionStore, Option<std::fs::File>)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let store = SessionStore::open(state_dir)?;
+    let lock = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(state_dir.join("lock"))
+        .ok();
+    if let Some(l) = &lock
+        && matches!(l.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    {
+        return Err(std::io::Error::other("another LMTE is using it"));
+    }
+    Ok((store, lock))
 }
 
 fn is_test_instance() -> bool {
@@ -170,11 +206,18 @@ pub struct Shell {
     windows: RefCell<Vec<Rc<Window>>>,
     last_focused: RefCell<Weak<Window>>,
     persist: Option<Persist>,
+    /// Held while this process owns the session folder.
+    lock: RefCell<Option<std::fs::File>>,
+    /// Why drafts are not being written, while they are not.
+    drafts_failing: RefCell<Option<String>>,
     restored: Cell<bool>,
     quitting: Cell<bool>,
     css: gtk::CssProvider,
     dark: Cell<bool>,
     system_interface: Option<gio::Settings>,
+    /// Inside Flatpak: the desktop's colour scheme, instead of
+    /// `system_interface`.
+    sandbox_scheme: Option<theme::SandboxScheme>,
     shutdown: RefCell<Option<Rc<shutdown::Guard>>>,
 }
 
@@ -189,11 +232,17 @@ impl Shell {
             &glib::user_config_dir(),
             &glib::user_state_dir(),
         );
-        let persist = match SessionStore::open(&state_dir).and_then(Persist::start) {
-            Ok(p) => Some(p),
+        let opened = open_store(&state_dir).and_then(|(store, lock)| {
+            let persist = Persist::start(store, |why| {
+                glib::idle_add_once(move || shell().drafts_health(why));
+            })?;
+            Ok((persist, lock))
+        });
+        let (persist, lock) = match opened {
+            Ok((p, l)) => (Some(p), l),
             Err(e) => {
                 eprintln!("lmte: cannot use the session folder, so tabs are not restored: {e}");
-                None
+                (None, None)
             }
         };
         trace::phase("session");
@@ -206,11 +255,16 @@ impl Shell {
             windows: RefCell::new(Vec::new()),
             last_focused: RefCell::new(Weak::new()),
             persist,
+            lock: RefCell::new(lock),
+            drafts_failing: RefCell::new(None),
             restored: Cell::new(false),
             quitting: Cell::new(false),
             css,
             dark: Cell::new(false),
             system_interface: theme::system_interface_settings(),
+            sandbox_scheme: gtk::Settings::default()
+                .filter(|_| opener::sandboxed())
+                .map(|s| theme::SandboxScheme::watch(&s, || shell().refresh_theme())),
             shutdown: RefCell::new(None),
         });
         SHELL.with(|s| *s.borrow_mut() = Some(this.clone()));
@@ -222,6 +276,10 @@ impl Shell {
         this.refresh_theme();
         if let Some(gtk_settings) = gtk::Settings::default() {
             theme::follow_gtk_scheme(&gtk_settings, || shell().dark.get());
+            let keep = std::env::var_os("LMTE_ANIMATIONS");
+            if !theme::keep_animations(is_test_instance(), keep.as_deref()) {
+                theme::animations_off(&gtk_settings);
+            }
         }
         trace::phase("theme");
         this.install_app_actions();
@@ -231,9 +289,16 @@ impl Shell {
         {
             app.set_accels_for_action(b.action, b.accels);
         }
-        app.connect_query_end(|_| shell().save_for_exit());
+        app.connect_query_end(|_| shell().save_for_logout());
+        // The session manager can end LMTE without the Quit action.
+        app.connect_shutdown(|_| {
+            let s = shell();
+            if !s.quitting.get() {
+                s.save_for_logout();
+            }
+        });
         trace::phase("actions");
-        *this.shutdown.borrow_mut() = Some(shutdown::Guard::start(|| shell().save_for_exit()));
+        *this.shutdown.borrow_mut() = Some(shutdown::Guard::start(|| shell().save_for_logout()));
         trace::phase("startup-done");
     }
 
@@ -391,11 +456,18 @@ impl Shell {
         }
     }
 
+    /// Self-test: the effective theme.
+    #[cfg(debug_assertions)]
+    pub fn is_dark(&self) -> bool {
+        self.dark.get()
+    }
+
     fn refresh_theme(&self) {
-        let dark = theme::is_dark(
-            self.settings.borrow().theme,
-            theme::system_prefers_dark(self.system_interface.as_ref()),
-        );
+        let system_dark = match &self.sandbox_scheme {
+            Some(s) => s.is_dark(),
+            None => theme::system_prefers_dark(self.system_interface.as_ref()),
+        };
+        let dark = theme::is_dark(self.settings.borrow().theme, system_dark);
         self.dark.set(dark);
         theme::apply(&self.css, dark);
         for w in self.windows() {
@@ -473,7 +545,18 @@ impl Shell {
         trace::watch_first_frame(w.win.upcast_ref());
         self.windows.borrow_mut().push(w.clone());
         self.note_focused(&w);
+        if let Some(why) = self.drafts_failing.borrow().as_deref() {
+            w.set_alert(Some(&text::drafts_failing(why)));
+        }
         w
+    }
+
+    /// Writing drafts or the session started to fail (why), or works again.
+    fn drafts_health(&self, why: Option<String>) {
+        for w in self.windows() {
+            w.set_alert(why.as_deref().map(text::drafts_failing).as_deref());
+        }
+        *self.drafts_failing.borrow_mut() = why;
     }
 
     fn activate(&self) {
@@ -671,7 +754,7 @@ impl Shell {
     }
 
     /// Buffer changed: schedule the draft (2 s after the last edit, at
-    /// least every 30 s) and the line-ending re-check.
+    /// least every 5 s) and the line-ending re-check.
     ///
     /// GtkTextBuffer emits `changed` before it sets `modified`, so the first
     /// edit of a clean tab is not modified yet here; the timer checks.
@@ -693,7 +776,8 @@ impl Shell {
         *tab.draft_soon.borrow_mut() = Some(id);
         if tab.draft_max.borrow().is_none() {
             let t = Rc::downgrade(tab);
-            let id = glib::timeout_add_local_once(DRAFT_MAX_INTERVAL, move || {
+            let interval = draft_max_interval(tab.buffer().char_count());
+            let id = glib::timeout_add_local_once(interval, move || {
                 if let Some(tab) = t.upgrade() {
                     tab.draft_max.borrow_mut().take();
                     shell().write_draft_now(&tab);
@@ -779,11 +863,25 @@ impl Shell {
         }
     }
 
-    /// Writes every draft and the session and waits for the disk (quit with
-    /// session restore on, logout, shutdown). Runs whatever the setting says
-    /// when called for logout or shutdown, so unsaved text survives them.
-    pub fn save_for_exit(&self) {
-        let Some(p) = &self.persist else { return };
+    /// Logout and shutdown: whatever the session restore setting says, so
+    /// unsaved text survives them. There is no time to ask anything.
+    fn save_for_logout(&self) {
+        if let Err(why) = self.save_for_exit() {
+            eprintln!("lmte: unsaved text may be lost: {why}");
+        }
+    }
+
+    /// Writes every draft and the session and waits for the disk. An error:
+    /// something is not on disk, and why.
+    fn save_for_exit(&self) -> Result<(), String> {
+        let Some(p) = &self.persist else {
+            return Ok(());
+        };
+        // Ended before it showed anything (`--gapplication-service` that
+        // nobody calls): what the last LMTE left stays.
+        if !self.restored.get() {
+            return Ok(());
+        }
         for w in self.windows() {
             for t in w.tabs() {
                 t.cancel_timers();
@@ -805,9 +903,7 @@ impl Shell {
             }
         }
         self.queue_session(Moment::Final);
-        if !p.flush() {
-            eprintln!("lmte: writing the session took too long");
-        }
+        p.flush()
     }
 
     fn ensure_restored(&self) -> bool {
@@ -815,7 +911,8 @@ impl Shell {
             return false;
         }
         let Some(p) = &self.persist else { return false };
-        let plan = session_plan::plan_restore(p.store().load());
+        let load = session_plan::adopt_drafts(p.store().load(), &p.store().dir().join("drafts"));
+        let plan = session_plan::plan_restore(load);
         let mut lost = Vec::new();
         let mut created = false;
         for rw in &plan.windows {
@@ -917,7 +1014,7 @@ impl Shell {
         }
         let window = window.clone();
         glib::spawn_future_local(async move {
-            if !confirm_unsaved(&window, &window.tabs()).await {
+            if !confirm_unsaved(&window, || window.tabs(), None).await {
                 return;
             }
             let s = shell();
@@ -954,30 +1051,43 @@ impl Shell {
     }
 
     /// File > Exit, closing the last window. With session restore on it never
-    /// asks: every window comes back on the next launch. Without it, one
-    /// prompt lists every unsaved tab.
+    /// asks: every window comes back on the next launch. Without it, or when
+    /// the unsaved text could not be written, one prompt lists every unsaved
+    /// tab.
     pub fn quit(&self) {
         if self.quitting.get() {
             return;
         }
+        let mut failed = None;
         if self.restore_on() {
-            self.save_for_exit();
-            self.finish_quit();
-            return;
+            match self.save_for_exit() {
+                Ok(()) => {
+                    self.finish_quit();
+                    return;
+                }
+                Err(why) => failed = Some(why),
+            }
         }
-        let all: Vec<Rc<Tab>> = self.windows().iter().flat_map(|w| w.tabs()).collect();
         let Some(parent) = self.target_window() else {
             self.finish_quit();
             return;
         };
         self.quitting.set(true);
         glib::spawn_future_local(async move {
-            let ok = confirm_unsaved(&parent, &all).await;
+            let all =
+                || -> Vec<Rc<Tab>> { shell().windows().iter().flat_map(|w| w.tabs()).collect() };
+            let ok = confirm_unsaved(&parent, all, failed.as_deref()).await;
             let s = shell();
             if ok {
+                // Everything was saved: the session that could not be
+                // written before may be now. (Discarded text is not kept.)
+                if failed.is_some() && all().iter().all(|t| !t.is_modified()) {
+                    s.save_for_logout();
+                }
                 s.finish_quit();
             } else {
                 s.quitting.set(false);
+                s.write_session();
             }
         });
     }
@@ -989,11 +1099,13 @@ impl Shell {
         {
             // Leftovers of a logout or shutdown save that was then cancelled.
             p.clear();
-            p.flush();
+            let _ = p.flush();
         }
         for w in self.windows() {
             self.destroy_window(&w);
         }
+        // The next LMTE may start before this process has ended.
+        self.lock.borrow_mut().take();
         self.app.quit();
     }
 }
@@ -1005,14 +1117,22 @@ fn report_refused(window: &Rc<Window>, refused: &[String]) {
 }
 
 /// Save all / Discard all / Cancel for the unsaved tabs among `tabs`.
-/// Returns true when closing may go on.
-async fn confirm_unsaved(parent: &Rc<Window>, tabs: &[Rc<Tab>]) -> bool {
-    let unsaved: Vec<Rc<Tab>> = tabs.iter().filter(|t| t.is_modified()).cloned().collect();
+/// `failed`: why they cannot simply be kept for the next start. Returns true
+/// when closing may go on.
+async fn confirm_unsaved(
+    parent: &Rc<Window>,
+    tabs: impl Fn() -> Vec<Rc<Tab>>,
+    failed: Option<&str>,
+) -> bool {
+    let unsaved: Vec<Rc<Tab>> = tabs().into_iter().filter(|t| t.is_modified()).collect();
     if unsaved.is_empty() {
         return true;
     }
     let titles: Vec<String> = unsaved.iter().map(|t| t.title()).collect();
-    let (message, detail) = text::unsaved_prompt(&titles);
+    let (message, mut detail) = text::unsaved_prompt(&titles);
+    if let Some(why) = failed {
+        detail = format!("{}\n\n{detail}", text::drafts_failing(why));
+    }
     let choice = dialogs::choose(
         parent.win.upcast_ref(),
         &message,
@@ -1024,13 +1144,8 @@ async fn confirm_unsaved(parent: &Rc<Window>, tabs: &[Rc<Tab>]) -> bool {
     .await;
     match choice {
         0 => {
-            let editable: Vec<Rc<Tab>> = unsaved
-                .iter()
-                .filter(|t| t.is_editable())
-                .cloned()
-                .collect();
-            files::save_tabs(parent, &editable).await
-                && unsaved.iter().all(|t| !t.is_modified() || !t.is_editable())
+            // Text typed while the files were written is not in them.
+            files::save_tabs(parent, &unsaved).await && tabs().iter().all(|t| !t.is_modified())
         }
         1 => true,
         _ => false,
@@ -1078,7 +1193,24 @@ mod tests {
     #[test]
     fn draft_timing_matches_the_design() {
         assert_eq!(DRAFT_DELAY, Duration::from_secs(2));
-        assert_eq!(DRAFT_MAX_INTERVAL, Duration::from_secs(30));
+        assert_eq!(draft_max_interval(100), Duration::from_secs(5));
+        assert_eq!(draft_max_interval(2_000_000), Duration::from_secs(30));
+    }
+
+    /// Only one process works in a session folder.
+    #[test]
+    fn the_session_folder_is_locked() {
+        let tmp = crate::testutil::TempDir::new("lock");
+        let (_store, lock) = open_store(tmp.path()).unwrap();
+        let e = open_store(tmp.path()).expect_err("in use");
+        assert!(e.to_string().contains("another LMTE"), "{e}");
+        assert!(lock.is_some());
+        drop(lock);
+        open_store(tmp.path()).unwrap();
+        // No lock file can be made: the session opens all the same.
+        std::fs::remove_file(tmp.path().join("lock")).unwrap();
+        std::fs::create_dir(tmp.path().join("lock")).unwrap();
+        assert!(open_store(tmp.path()).unwrap().1.is_none());
     }
 
     /// What `lmte ARG…` opens, the way [`handle_command_line`] checks it.

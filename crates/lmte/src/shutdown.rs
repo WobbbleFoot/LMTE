@@ -8,11 +8,14 @@
 //!
 //! - systemd-logind: LMTE takes a "delay" inhibitor for shutdown over the
 //!   system D-Bus (a Unix socket, no network) and writes everything when
-//!   `PrepareForShutdown(true)` arrives, then releases the inhibitor.
-//! - GtkApplication's `query-end` (GNOME session logout), connected in app.rs.
+//!   `PrepareForShutdown(true)` arrives, then releases the inhibitor. When
+//!   the shutdown is cancelled it takes a new one.
+//! - GtkApplication's `query-end` (logout), connected in app.rs. GTK 4.22 and
+//!   later hear of a logout only through the desktop portal.
 //!
-//! A plain `kill -TERM` still ends LMTE at once; drafts are then at most the
-//! draft interval old, as after a crash.
+//! A plain `kill -TERM`, or a compositor that exits, still ends LMTE at once;
+//! drafts are then at most the draft interval old, as after a crash.
+//! ci/selftest/logout.txt tests both ways against a stand-in.
 
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
@@ -34,8 +37,8 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// Starts in the background; `on_shutdown` runs once when logind
-    /// announces a shutdown. Failures (no system bus, no logind) are silent.
+    /// Starts in the background; `on_shutdown` runs when logind announces a
+    /// shutdown. Failures (no system bus, no logind) are silent.
     pub fn start(on_shutdown: impl Fn() + 'static) -> Rc<Self> {
         let guard = Rc::new(Self::default());
         let g = Rc::downgrade(&guard);
@@ -55,13 +58,17 @@ impl Guard {
                 None,
                 gio::DBusSignalFlags::NONE,
                 move |signal| {
-                    let starting = signal.parameters.get::<(bool,)>().is_some_and(|(b,)| b);
+                    let Some((starting,)) = signal.parameters.get::<(bool,)>() else {
+                        return;
+                    };
+                    let Some(g) = w.upgrade() else { return };
                     if starting {
                         cb();
-                        if let Some(g) = w.upgrade() {
-                            // Releasing the inhibitor lets the shutdown go on.
-                            g.fd.borrow_mut().take();
-                        }
+                        // Releasing the inhibitor lets the shutdown go on.
+                        g.fd.borrow_mut().take();
+                    } else if g.fd.borrow().is_none() {
+                        let bus = signal.connection.clone();
+                        glib::spawn_future_local(async move { g.take_inhibitor(&bus).await });
                     }
                 },
             );

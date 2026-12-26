@@ -1,0 +1,20 @@
+# Part 2: both drafts can be edited and saved. The changed file is replaced
+# only after asking; the other keeps its encoding and line endings.
+tabs
+expect-contains my-one
+sh mv @OUT@/wide.away @OUT@/wide.md
+caret 0
+type new\n
+save
+sh printf 'new\r\nmy-one\r\ntwo\r\n' | iconv -t UTF-16LE | (printf '\377\376'; cat) | cmp - @OUT@/wide.md
+tab 0
+expect-contains my-first
+type-focused x
+key <Control>s
+respond Cancel
+sh printf 'a\0b\n' | cmp - @OUT@/nul.md
+key <Control>s
+respond Replace
+wait 1500
+sh printf 'my-xfirst\n' | cmp - @OUT@/nul.md
+quit

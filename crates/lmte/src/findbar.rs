@@ -97,9 +97,9 @@ impl FindBar {
     /// Wires the bar's widgets to the window.
     pub fn connect(&self, window: Weak<Window>) {
         let w = window.clone();
-        self.find_entry.connect_search_changed(move |e| {
+        self.find_entry.connect_search_changed(move |_| {
             if let Some(win) = w.upgrade() {
-                win.find_bar().settings.set_search_text(Some(&e.text()));
+                win.find_bar().sync_text();
                 win.find_refresh_count();
             }
         });
@@ -172,23 +172,35 @@ impl FindBar {
         self.root.is_visible()
     }
 
+    /// Searches for what the Find box holds now. The box reports a change
+    /// only 150 ms after the last key, so Enter would look for the old text.
+    pub fn sync_text(&self) {
+        let text = self.find_entry.text();
+        if self.settings.search_text().unwrap_or_default() != text {
+            self.settings
+                .set_search_text(Some(text.as_str()).filter(|t| !t.is_empty()));
+        }
+    }
+
     pub fn open(&self, replace: bool, prefill: Option<&str>) {
         self.replace_row.set_visible(replace);
         self.root.set_visible(true);
         if let Some(text) = prefill.filter(|t| !t.is_empty() && !t.contains(['\n', '\r'])) {
             self.find_entry.set_text(text);
         }
-        self.settings.set_search_text(
-            Some(&self.find_entry.text())
-                .filter(|t| !t.is_empty())
-                .map(|t| t.as_str()),
-        );
+        self.sync_text();
         if replace && !self.find_entry.text().is_empty() {
             self.replace_entry.grab_focus();
         } else {
             self.find_entry.grab_focus();
             self.find_entry.select_region(0, -1);
         }
+    }
+
+    /// Self-test: what the match counter shows.
+    #[cfg(debug_assertions)]
+    pub fn count_text(&self) -> String {
+        self.count.text().to_string()
     }
 
     pub fn close(&self) {

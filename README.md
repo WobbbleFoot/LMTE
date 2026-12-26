@@ -35,7 +35,9 @@ More screenshots: [tasks and callouts (light)](docs/screenshots/light-tasks-call
   Enter, paste and drop insert the document's own line ending. Saves are atomic (temp file, fsync, rename) and keep
   the file's mode; symlinks stay links.
 - **Session restore**: windows, tabs and unsaved text come back after quitting, after a crash and after
-  `kill -9`. Drafts are written 2 seconds after the last edit and at least every 30 seconds. Only the tab that was
+  `kill -9`. Drafts are written 2 seconds after the last edit and at least every 5 seconds while you type on (every
+  30 seconds in texts over about 500,000 characters). When they cannot be written, for example on a full disk, the
+  window says so and quitting asks before anything is lost. Only the tab that was
   active is read at start-up, right after the window appears; the other tabs show their names and unsaved-changes
   dots at once and read their file or draft the first time you show them. Until then their files and drafts are left
   exactly as they were, also when you quit. A tab whose draft and file can no longer be read is never saved over
@@ -174,7 +176,6 @@ flatpak run io.github.wobbblefoot.LMTE notes.md
 The Flatpak may read and write your files and `/tmp` (`--filesystem=host`), because relative links and reopened
 tabs need the real folder of a document. It has no network permission. What differs from a normal install:
 
-- "System" in Settings gives the light theme, also on a dark desktop. Choose Dark there.
 - The window buttons follow the desktop's button layout, so GNOME's default shows only Close.
 - Files the sandbox cannot see at their real path, such as those in `/var/tmp`, open and save, but their relative
   links do not work and their tabs are not reopened after you log out.
@@ -226,9 +227,12 @@ Settings are stored in `~/.config/lmte/settings.ini`; open tabs and unsaved draf
 - **The document font is not bundled.** Selawik (window chrome) and JetBrains Mono (code) ship with LMTE; document
   text uses Noto Sans when it is installed, otherwise your system's default sans-serif.
 - No file watching: if another program changes an open file, the last save wins.
-- `kill -TERM` and `SIGHUP` end LMTE at once (no signal handler yet). Unsaved text is still recovered from the
-  drafts, which are at most 2 seconds old. A GNOME logout and a system shutdown through logind are meant to save
-  everything first; that path has not been tested end to end.
+- `kill -TERM`, `SIGHUP` and a compositor that exits (a Hyprland logout) end LMTE at once (no signal handler yet).
+  Unsaved text is still recovered from the drafts: what you typed in the last 5 seconds can be missing, or in the
+  last 30 seconds in texts over about 500,000 characters. A system shutdown (logind) and a logout that the desktop
+  portal announces save everything first; both are tested against stand-ins, not in a real session.
+- **Save As** adds `.md` to a name without an extension, also when "Text (*.txt)" is chosen (GTK does not tell LMTE
+  which type was picked). Type `.txt` to save as text.
 - `lmte file.md` hands the file to the running window and returns at once, so LMTE cannot be used as a blocking
   editor (for example for `git commit`).
 - Math and footnotes are shown as plain text; raw HTML is always shown literally.
@@ -309,10 +313,12 @@ the same scripts in a private headless compositor (`mutter --headless`, on a pri
 no running desktop; use the script's `png` command for pictures there (rendered at the monitor's scale).
 `NO_OPENER=1` runs it with no application registered for http, https or mailto; `SCALE=1.25` (or 1.5, 2) sets the
 virtual monitor's scale; `RENDERER=cairo` sets `GSK_RENDERER`; `KEEP_ENV=1` keeps the last run's session (to test
-restore); `FAKE_PORTAL=1 LMTE_ENV=LMTE_TEST_PORTAL=1` sends links to a stand-in OpenURI portal, as inside Flatpak.
+restore); `FAKE_PORTAL=1 LMTE_ENV=LMTE_TEST_PORTAL=1` sends links to a stand-in OpenURI portal, as inside Flatpak;
+`FAKE_SESSION=1` adds a stand-in logind and logout (`logout.txt`).
 `ci/selftest/` has scripts for these (long-line question, session restore, lazily restored tabs
 (`lazy-restore-1.txt` to `-4.txt`), a restored tab that cannot be read and Save all (`unreadable-restore-1.txt`
-and `-2.txt`), a restored caret that stays in view, refused files, portal, menus, renderer
+and `-2.txt`), a restored caret that stays in view, find and replace, keyboard focus,
+drafts that cannot be written, logout, the Flatpak theme, refused files, portal, menus, renderer
 pictures, and `screenshots.txt`, which makes `docs/screenshots/`). The script exits 0 only
 when every step passed, 1 when one failed and 2 when LMTE could not run at all.
 `ci/render-compare.sh OUTDIR` renders the same documents with each renderer at 1, 1.25, 1.5 and 2x and reports

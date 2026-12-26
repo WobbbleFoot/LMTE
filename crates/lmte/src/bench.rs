@@ -761,6 +761,9 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
 /// CPU time this thread has used, in ms: on a loaded machine it says more
 /// than the wall clock. 0 when the kernel does not report it.
 fn thread_cpu_ms() -> f64 {
+    // The kernel brings the figure up to date when it schedules; without
+    // this it can be one tick (1 ms) behind.
+    std::thread::yield_now();
     std::fs::read_to_string("/proc/thread-self/schedstat")
         .ok()
         .and_then(|s| s.split(' ').next()?.parse::<f64>().ok())
@@ -779,14 +782,19 @@ async fn replace_bench(path: PathBuf) -> Result<(), String> {
     };
     settled().await?;
     w.open_replace("to", "tu");
-    let ctx = tab.existing_search_context().ok_or("no search context")?;
+    // Looked up each time: Replace All can start a new context, and an old
+    // one kept alive here would go on scanning every edit.
+    let count = || {
+        tab.existing_search_context()
+            .map_or(-1, |ctx| ctx.occurrences_count())
+    };
     // GtkSourceView counts the matches in idles after every edit; a Replace
     // All that starts before it has finished is a different measurement
-    // (`LMTE_BENCH_UNCOUNTED=1`).
+    // (`LMTE_BENCH_UNCOUNTED=1`: it follows the undo at once).
     let wait_count = std::env::var_os("LMTE_BENCH_UNCOUNTED").is_none();
     let counted = || async {
         let start = Instant::now();
-        while ctx.occurrences_count() < 0 {
+        while count() < 0 {
             if start.elapsed() > limit {
                 return Err("the matches were never counted");
             }
@@ -795,22 +803,33 @@ async fn replace_bench(path: PathBuf) -> Result<(), String> {
         Ok(ms(start.elapsed()))
     };
     counted().await?;
-    let matches = ctx.occurrences_count();
+    let matches = count();
     let before = tab.view().text();
     for round in 1..=env_count(ROUNDS_ENV, 3) {
         for (name, undo) in [("replace", false), ("undo", true)] {
-            sleep(Duration::from_secs(1)).await;
-            settled().await?;
-            let count_ms = if wait_count { counted().await? } else { 0.0 };
+            let at_once = !undo && !wait_count;
+            let count_ms = if !at_once {
+                sleep(Duration::from_secs(1)).await;
+                settled().await?;
+                counted().await?
+            } else {
+                0.0
+            };
             let (t0, cpu0) = (Instant::now(), thread_cpu_ms());
             if undo {
-                tab.buffer().undo();
+                // As Ctrl+Z with the caret in the text.
+                tab.focus_text();
+                let _ = WidgetExt::activate_action(&w.win, "win.undo", None);
             } else {
                 w.replace_all();
             }
             let (t1, cpu1) = (Instant::now(), thread_cpu_ms());
             let frame = wait_paint_after(t1, limit).await.ok_or("no frame")?;
-            let done = settled().await?;
+            let done = if !undo || wait_count {
+                settled().await?
+            } else {
+                frame
+            };
             say(&format!(
                 "{name} round={round} matches={matches} counted_after_ms={count_ms:.0} call_ms={:.1} call_cpu_ms={:.1} first_paint_ms={:.1} settled_ms={:.1}",
                 ms(t1 - t0),
@@ -889,17 +908,7 @@ async fn open_bench(path: PathBuf) -> Result<(), String> {
         b.borrow_mut().push(Instant::now());
         glib::ControlFlow::Continue
     });
-    // This thread's time on a CPU: a busy machine stretches it far less.
-    let cpu = || {
-        // (The kernel brings the figure up to date when it schedules.)
-        std::thread::yield_now();
-        let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
-        s.split(' ')
-            .next()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(0.0, |ns| ns as f64 / 1e6)
-    };
-    let c0 = cpu();
+    let c0 = thread_cpu_ms();
     let t0 = Instant::now();
     lmte_view::bench::take_timeline();
     let tab = open(&w, path).await?;
@@ -913,10 +922,10 @@ async fn open_bench(path: PathBuf) -> Result<(), String> {
             let (tags, all) = tab.view().visible_progress();
             let now = Instant::now();
             if tags && tagged.get().is_none() {
-                tagged.set(Some((now, cpu() - c0)));
+                tagged.set(Some((now, thread_cpu_ms() - c0)));
             }
             if all {
-                formatted.set(Some((now, cpu() - c0)));
+                formatted.set(Some((now, thread_cpu_ms() - c0)));
             }
             if all || now - t0 > Duration::from_secs(60) {
                 return glib::ControlFlow::Break;
@@ -927,14 +936,14 @@ async fn open_bench(path: PathBuf) -> Result<(), String> {
     let first = wait_paint_after(shown, Duration::from_secs(30))
         .await
         .ok_or("no frame after opening")?;
-    let first_cpu = cpu() - c0;
+    let first_cpu = thread_cpu_ms() - c0;
     let mode = tab.view().mode();
     let settled = if mode == lmte_view::ViewMode::Formatted {
         wait_settled(&tab, Duration::from_secs(60)).await
     } else {
         None
     };
-    let settled_cpu = cpu() - c0;
+    let settled_cpu = thread_cpu_ms() - c0;
     let work = lmte_view::bench::take_timeline();
     // Some time for GTK's background line validation after the paint.
     sleep(Duration::from_secs(2)).await;
@@ -967,9 +976,10 @@ async fn open_bench(path: PathBuf) -> Result<(), String> {
         crate::trace::renderer_name(w.win.upcast_ref())
     ));
     say(&format!(
-        "open_cpu first_paint_ms={first_cpu:.1} visible_tagged_ms={} visible_formatted_ms={} settled_ms={settled_cpu:.1}",
+        "open_cpu first_paint_ms={first_cpu:.1} visible_tagged_ms={} visible_formatted_ms={} settled_ms={}",
         at_cpu(&tagged),
-        at_cpu(&formatted)
+        at_cpu(&formatted),
+        settled.map_or("-".into(), |_| format!("{settled_cpu:.1}"))
     ));
     let mut line = String::new();
     for kind in ["slices", "near post", "post"] {

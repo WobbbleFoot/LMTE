@@ -1,0 +1,27 @@
+# The keyboard focus follows what is on screen: a click on a tab puts it in
+# that tab's text, also from the Settings page, and F3 and Ctrl+G leave the
+# Settings page first.
+type alpha one alpha
+new-tab
+type beta
+tab 0
+focus text
+settings show
+focus other
+tab 1
+focus text
+type-focused XY
+expect-contains betaXY
+tab 0
+expect-contains alpha one alpha
+key <Control>f
+find-enter alpha
+settings show
+key F3
+focus text
+selected alpha
+settings show
+key <Control>g
+respond Cancel
+focus text
+quit

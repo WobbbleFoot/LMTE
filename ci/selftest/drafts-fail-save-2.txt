@@ -1,0 +1,5 @@
+# Part 2: the session on disk is the one LMTE was closed with.
+tabs
+expect-contains my-text
+expect-notice none
+quit

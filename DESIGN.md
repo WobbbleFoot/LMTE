@@ -133,5 +133,7 @@ Symbolic variant: the same page outline and `#` in a single colour.
 
 ## Motion
 
-None in the text area. Tab hover and button states change instantly; GTK's own animations follow
-`gtk-enable-animations`, so reduced-motion settings are respected.
+None. LMTE turns GTK's animations off in its own windows (`gtk-enable-animations`), whatever the desktop's setting:
+menus, tab switches, scrollbars and button states change at once. They repainted the window while typing: in a table
+cell of a 1 MB file, keystrokes that took over 8 ms to paint fell from 162-207 to 70-121 of 300. Reduced-motion
+settings are respected by having no motion.

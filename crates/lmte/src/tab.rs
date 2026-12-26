@@ -66,21 +66,30 @@ pub enum Follow {
     Stop,
 }
 
-/// One frame of [`follow_caret`]: `caret_moved` (the caret is no longer
-/// where it was restored), `top_changed` (the first visible line differs
-/// from the last frame's), `scrolled` (LMTE scrolled in the last frame, so
-/// the top line was expected to change), `visible` (the caret's line is in
-/// view). GTK keeps the first visible line still while it measures the
-/// lines above it, so a top line that changed without a scroll of LMTE's is
-/// the user's doing.
-pub fn follow_step(caret_moved: bool, top_changed: bool, scrolled: bool, visible: bool) -> Follow {
-    if caret_moved || (top_changed && !scrolled) {
+/// One frame of [`follow_caret`]: `acted` (the caret is no longer where it
+/// was restored, or the user scrolled), `visible` (the caret's line is in
+/// view). That the first visible line changed says nothing: GTK keeps it
+/// still while it measures the lines above it, but not when a view change or
+/// a late parse result changes the lines' heights once more.
+pub fn follow_step(acted: bool, visible: bool) -> Follow {
+    if acted {
         Follow::Stop
     } else if visible {
         Follow::Keep
     } else {
         Follow::Scroll
     }
+}
+
+/// Whether [`follow_caret`] is at work, shared with the tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Following {
+    /// No (not started, finished, or the user scrolled).
+    #[default]
+    No,
+    Yes,
+    /// Yes, and the view mode has changed: every line is laid out anew.
+    Relayout,
 }
 
 /// Keeps a restored caret in view while GtkTextView lays out the lines
@@ -94,44 +103,73 @@ pub fn follow_step(caret_moved: bool, top_changed: bool, scrolled: bool, visible
 ///
 /// `veil`, made transparent by [`Tab::set_caret`], is drawn again in the
 /// first frame that shows the caret's line (or when following stops).
-fn follow_caret(view: &gtk::TextView, veil: Option<gtk::ScrolledWindow>) {
+fn follow_caret(
+    view: &gtk::TextView,
+    veil: Option<gtk::ScrolledWindow>,
+    following: Rc<Cell<Following>>,
+) {
     /// Safety cap: a layout that never completes stops being followed.
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
     let buf = view.buffer();
     let caret = buf.iter_at_mark(&buf.get_insert()).offset();
     let started = std::time::Instant::now();
-    let top: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
-    let scrolled = Rc::new(Cell::new(false));
+    following.set(Following::Yes);
+    // The user's wheel, touchpad, scrollbar and keys: anything pressed in
+    // the scrolled window.
+    let input = gtk::EventControllerLegacy::new();
+    input.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let f = following.clone();
+    input.connect_event(move |_, event| {
+        if matches!(
+            event.event_type(),
+            gdk::EventType::Scroll
+                | gdk::EventType::ButtonPress
+                | gdk::EventType::TouchBegin
+                | gdk::EventType::KeyPress
+        ) {
+            f.set(Following::No);
+        }
+        glib::Propagation::Proceed
+    });
+    let scroller = view.ancestor(gtk::ScrolledWindow::static_type());
+    if let Some(s) = &scroller {
+        s.add_controller(input.clone());
+    }
     // Set by a default-idle source, which runs only once GTK's line
     // validation (HIGH_IDLE + 25) has finished. Added at the first frame:
     // a tab that is not shown yet has no validation running.
-    let laid_out: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+    let laid_out: RefCell<Rc<Cell<Option<bool>>>> = RefCell::default();
     let veil = RefCell::new(veil);
     let unveil = move || {
         if let Some(s) = veil.borrow_mut().take() {
             s.set_opacity(1.0);
         }
     };
+    let finish = move |f: &Cell<Following>| {
+        f.set(Following::No);
+        if let Some(s) = &scroller {
+            s.remove_controller(&input);
+        }
+    };
     view.add_tick_callback(move |v, _| {
         let buf = v.buffer();
         let at = buf.iter_at_mark(&buf.get_insert());
-        let vis = v.visible_rect();
-        let line = v.line_at_y(vis.y()).0.line();
+        if following.get() == Following::Relayout {
+            following.set(Following::Yes);
+            laid_out.replace(Rc::default());
+        }
+        let laid_out = laid_out.borrow();
         let done = laid_out.get() == Some(true);
-        let step = follow_step(
-            at.offset() != caret || started.elapsed() > LIMIT,
-            top.get().is_some_and(|t| t != line),
-            scrolled.replace(false),
-            caret_visible(v),
-        );
-        top.set(Some(line));
+        let acted =
+            following.get() == Following::No || at.offset() != caret || started.elapsed() > LIMIT;
         if laid_out.get().is_none() {
             let flag = laid_out.clone();
             laid_out.set(Some(false));
             glib::idle_add_local_once(move || flag.set(Some(true)));
         }
-        match step {
+        match follow_step(acted, caret_visible(v)) {
             Follow::Stop => {
+                finish(&following);
                 unveil();
                 crate::trace::event("caret-follow-stop");
                 return glib::ControlFlow::Break;
@@ -141,12 +179,12 @@ fn follow_caret(view: &gtk::TextView, veil: Option<gtk::ScrolledWindow>) {
                 // scroll_to_mark waits for the next allocation and then
                 // animates, and the layout moves on meanwhile.
                 scroll_now(v, &at, 0.3);
-                scrolled.set(true);
                 if caret_visible(v) {
                     unveil();
                 }
             }
             Follow::Keep if done => {
+                finish(&following);
                 unveil();
                 crate::trace::event("caret-shown");
                 return glib::ControlFlow::Break;
@@ -170,6 +208,8 @@ pub struct Pending {
     /// The draft, read into memory before the drafts folder was cleared
     /// (session restore off). `Err`: there was none to read.
     pinned: Option<Result<String, std::io::ErrorKind>>,
+    /// The draft exists but could not be read: why, and where it is kept.
+    aside: Option<String>,
     /// The text, read when the tab was first shown and kept while the
     /// long-line question is open.
     read: Option<Restored>,
@@ -184,13 +224,51 @@ impl Pending {
         )
     }
 
-    fn read_draft(&self, id: &str) -> std::io::Result<String> {
+    /// Reads the draft. One that exists but cannot be read is moved aside,
+    /// where no later draft replaces it and no clean-up removes it.
+    fn read_draft(&mut self, id: &str) -> std::io::Result<String> {
+        if let Some(why) = &self.aside {
+            return Err(std::io::Error::other(why.clone()));
+        }
+        match self.read_draft_file(id) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                let kept = match &self.store {
+                    Some(store) => set_aside(store, id),
+                    None => return Err(e),
+                };
+                let why = format!(
+                    "The unsaved text of this tab could not be read: {e}. It is kept in {}",
+                    kept.display()
+                );
+                eprintln!("lmte: {why}");
+                self.aside = Some(why.clone());
+                Err(std::io::Error::other(why))
+            }
+            other => other,
+        }
+    }
+
+    fn read_draft_file(&self, id: &str) -> std::io::Result<String> {
         match (&self.pinned, &self.store) {
             (Some(Ok(text)), _) => Ok(text.clone()),
             (Some(Err(kind)), _) => Err(std::io::Error::from(*kind)),
             (None, Some(store)) => store.read_draft(id),
             (None, None) => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
         }
+    }
+}
+
+/// Renames the draft of tab `id` to a name that is no draft's; returns where
+/// it is now.
+fn set_aside(store: &SessionStore, id: &str) -> PathBuf {
+    let drafts = store.dir().join("drafts");
+    let from = drafts.join(format!("{id}.md"));
+    let to = (1..1000)
+        .map(|n| drafts.join(format!("{id}.unreadable-{n}.md")))
+        .find(|p| std::fs::symlink_metadata(p).is_err());
+    match to {
+        Some(to) if std::fs::rename(&from, &to).is_ok() => to,
+        _ => from,
     }
 }
 
@@ -245,6 +323,14 @@ pub struct Tab {
     pub encoding: Cell<Encoding>,
     pub line_endings: Cell<LineEndings>,
     pub read_only: Cell<Option<ReadOnlyReason>>,
+    /// The text is a draft over a file that now holds bytes LMTE cannot
+    /// write back: saving asks before it replaces them.
+    pub replaces: Cell<Option<ReadOnlyReason>>,
+    /// The text is a draft whose file could not be read: its encoding is
+    /// looked up before the first save.
+    pub file_unread: Cell<bool>,
+    /// See [`follow_caret`].
+    following: Rc<Cell<Following>>,
     /// Zoom in percent.
     pub zoom: Cell<u32>,
     /// A draft file for this tab exists (or is queued).
@@ -282,6 +368,7 @@ impl Tab {
             caret: rt.caret,
             store,
             pinned: None,
+            aside: None,
             read: None,
         };
         let draft = pending.has_draft();
@@ -380,6 +467,9 @@ impl Tab {
             encoding: Cell::new(Encoding::Utf8),
             line_endings: Cell::new(lmte_file::line_endings("")),
             read_only: Cell::new(None),
+            replaces: Cell::new(None),
+            file_unread: Cell::new(false),
+            following: Rc::default(),
             zoom: Cell::new(text::ZOOM_DEFAULT),
             draft_written: Cell::new(false),
             edits: Cell::new(0),
@@ -473,7 +563,7 @@ impl Tab {
         // a file opened into a new tab.
         let pending = self.pending.borrow_mut().take();
         if let Some(mut p) = pending {
-            let restored = p.read.take().unwrap_or_else(|| self.read(&p));
+            let restored = p.read.take().unwrap_or_else(|| self.read(&mut p));
             self.show_restored(restored, &p);
         }
         let window = self.window.borrow().upgrade();
@@ -483,8 +573,9 @@ impl Tab {
         self.view.get().expect("just built")
     }
 
-    fn read(&self, p: &Pending) -> Restored {
-        session_plan::read_restored(&p.source, p.recovered, &Limits::default(), || {
+    fn read(&self, p: &mut Pending) -> Restored {
+        let source = p.source.clone();
+        session_plan::read_restored(&source, p.recovered, &Limits::default(), || {
             p.read_draft(&self.id)
         })
     }
@@ -495,10 +586,14 @@ impl Tab {
             Restored::File(f) => {
                 self.load_file(f);
                 self.draft_written.set(false);
+                if let Some(why) = &p.aside {
+                    self.show_notice(Notice::Recovered, why);
+                }
             }
             Restored::FileDraft { text, file } => {
-                if let Some(f) = &file {
-                    self.set_file_meta(f);
+                match &file {
+                    Some(f) => self.set_draft_meta(f),
+                    None => self.file_unread.set(true),
                 }
                 self.load_draft(&text, false);
             }
@@ -570,7 +665,10 @@ impl Tab {
         let mut slot = self.pending.borrow_mut();
         let Some(p) = slot.as_mut() else { return };
         if p.pinned.is_none() && p.has_draft() {
-            p.pinned = Some(p.read_draft(&self.id).map_err(|e| e.kind()));
+            let read = p.read_draft(&self.id);
+            if p.aside.is_none() {
+                p.pinned = Some(read.map_err(|e| e.kind()));
+            }
         }
     }
 
@@ -667,6 +765,7 @@ impl Tab {
         if let Some(s) = &veil {
             s.set_opacity(0.0);
         }
+        let following = self.following.clone();
         // Scroll once the view has a size, right after the redraw and before
         // GtkTextView's background line validation: at the default idle
         // priority the scroll waited until every line of a large restored
@@ -675,8 +774,29 @@ impl Tab {
             let buf = view.source_buffer();
             view.scroll_to_mark(&buf.get_insert(), 0.0, true, 0.0, 0.3);
             crate::trace::event("caret-scroll");
-            follow_caret(view.upcast_ref::<gtk::TextView>(), veil);
+            follow_caret(view.upcast_ref::<gtk::TextView>(), veil, following);
         });
+    }
+
+    /// The view switched between Formatted, Syntax and Plain: a restored
+    /// caret still being followed stays in view through the new layout.
+    pub fn mode_changed(&self) {
+        if self.following.get() == Following::Yes {
+            self.following.set(Following::Relayout);
+        }
+        self.refresh_forced_notice();
+    }
+
+    /// Self-test: a restored caret is still being kept in view.
+    #[cfg(debug_assertions)]
+    pub fn following_caret(&self) -> bool {
+        self.following.get() != Following::No
+    }
+
+    /// Self-test: the user scrolls (what an input event does).
+    #[cfg(debug_assertions)]
+    pub fn user_scrolls(&self) {
+        self.following.set(Following::No);
     }
 
     /// Sets the path (Save As, open) and everything derived from it.
@@ -715,10 +835,19 @@ impl Tab {
         self.view().set_editable(f.read_only.is_none());
     }
 
+    /// What a draft takes from the file under it. The draft itself is
+    /// ordinary text, so it can be edited and saved whatever the file holds.
+    pub fn set_draft_meta(&self, f: &LoadedFile) {
+        self.encoding.set(f.encoding);
+        self.set_line_endings(f.line_endings);
+        self.replaces.set(f.read_only);
+        self.file_unread.set(false);
+    }
+
     /// Shows unsaved text (a draft): the tab starts modified.
     pub fn load_draft(&self, draft: &str, recovered: bool) {
         self.view().set_text(draft);
-        if self.path.borrow().is_none() {
+        if self.path.borrow().is_none() || self.file_unread.get() {
             self.set_line_endings(lmte_file::line_endings(draft));
         }
         self.buffer().set_modified(true);
@@ -832,10 +961,22 @@ impl Tab {
             let Some(win) = tab.window.borrow().upgrade() else {
                 return;
             };
-            win.find_bar().set_count(&tab, None);
+            // Every tab searches for the same words: only the shown one's
+            // count belongs in the bar.
+            if win.is_active(&tab) {
+                win.find_bar().set_count(&tab, None);
+            }
         });
         *self.search.borrow_mut() = Some(ctx.clone());
         ctx
+    }
+
+    /// Forgets the search in this tab (its highlight goes too). The next
+    /// [`Tab::search_context`] scans the text afresh.
+    pub fn drop_search_context(&self) {
+        if let Some(ctx) = self.search.borrow_mut().take() {
+            ctx.set_highlight(false);
+        }
     }
 
     pub fn existing_search_context(&self) -> Option<sourceview5::SearchContext> {
@@ -917,6 +1058,13 @@ mod tests {
             // The same context is handed out again.
             assert_eq!(tab.search_context(&settings), ctx);
 
+            // Dropped, it is really gone: one kept alive would go on
+            // scanning every edit.
+            let weak = ctx.downgrade();
+            drop(ctx);
+            tab.drop_search_context();
+            assert!(weak.upgrade().is_none());
+
             // A context created after a switch to dark starts dark.
             let later = Tab::new("t2".into());
             later.set_dark(true);
@@ -990,24 +1138,14 @@ mod tests {
     }
 
     /// While GTK measures the lines above a restored caret, the caret is
-    /// scrolled back into view whenever it leaves it, until the user acts:
-    /// the caret moves (typing, a click), or the first visible line changes
-    /// without a scroll of LMTE's (GTK keeps that line still while it
-    /// measures, so only the user moves it).
+    /// scrolled back into view whenever it leaves it, until the user acts.
     #[test]
     fn the_restored_caret_is_followed_until_the_user_acts() {
-        // (caret moved, top line changed, LMTE scrolled last frame, caret visible)
-        assert_eq!(follow_step(false, false, false, false), Follow::Scroll);
-        assert_eq!(follow_step(false, false, false, true), Follow::Keep);
-        // LMTE's own scroll moved the top line.
-        assert_eq!(follow_step(false, true, true, false), Follow::Scroll);
-        assert_eq!(follow_step(false, true, true, true), Follow::Keep);
-        // The user typed or clicked.
-        assert_eq!(follow_step(true, false, false, false), Follow::Stop);
-        assert_eq!(follow_step(true, true, true, true), Follow::Stop);
-        // The user scrolled.
-        assert_eq!(follow_step(false, true, false, false), Follow::Stop);
-        assert_eq!(follow_step(false, true, false, true), Follow::Stop);
+        // (caret moved or the user scrolled, caret visible)
+        assert_eq!(follow_step(false, false), Follow::Scroll);
+        assert_eq!(follow_step(false, true), Follow::Keep);
+        assert_eq!(follow_step(true, false), Follow::Stop);
+        assert_eq!(follow_step(true, true), Follow::Stop);
     }
 
     /// The restored caret's scroll must not wait for GtkTextView's
@@ -1210,6 +1348,95 @@ mod tests {
             let tab = restored("v2", &file);
             assert_eq!(tab.unreadable(), None, "the draft reads");
             assert_eq!(tab.view().text(), "the draft");
+        });
+    }
+
+    fn restored_with_draft(store: &SessionStore, id: &str, file: Option<&Path>) -> Rc<Tab> {
+        use crate::session_plan::{RestoreTab, TabSource};
+        let source = match file {
+            Some(path) => TabSource::File {
+                path: path.to_path_buf(),
+                draft: true,
+            },
+            None => TabSource::Draft,
+        };
+        let rt = RestoreTab {
+            id: id.into(),
+            source,
+            caret: 0,
+            recovered: false,
+        };
+        Tab::restored(&rt, Some(store.clone()))
+    }
+
+    /// A draft that is there but cannot be read is neither replaced nor
+    /// deleted: it is moved aside, and the tab says where. Needs a display.
+    #[test]
+    fn an_unreadable_draft_is_kept_aside() {
+        gtk::test_synced(|| {
+            let tmp = crate::testutil::TempDir::new("aside");
+            let store = SessionStore::open(&tmp.path().join("state")).unwrap();
+            let drafts = tmp.path().join("state/drafts");
+            let file = tmp.path().join("a.md");
+            std::fs::write(&file, "on disk\n").unwrap();
+            // A link is refused, as reading could fail for any reason.
+            let text = tmp.path().join("text");
+            std::fs::write(&text, "precious").unwrap();
+            for id in ["f1", "u1", "p1"] {
+                std::os::unix::fs::symlink(&text, drafts.join(format!("{id}.md"))).unwrap();
+            }
+            let kept =
+                |id: &str| std::fs::read_to_string(drafts.join(format!("{id}.unreadable-1.md")));
+
+            let tab = restored_with_draft(&store, "f1", Some(&file));
+            assert_eq!(tab.view().text(), "on disk\n");
+            assert_eq!(kept("f1").unwrap(), "precious");
+            assert!(tab.notice.is_visible());
+            assert!(tab.notice_label.text().contains("f1.unreadable-1.md"));
+            store.write_draft("f1", "a new draft").unwrap();
+            assert_eq!(kept("f1").unwrap(), "precious");
+
+            // Asked twice (the long-line question), the answer is the same.
+            let tab = restored_with_draft(&store, "u1", None);
+            for _ in 0..2 {
+                let why = tab.unreadable().expect("no text");
+                assert!(why.contains("u1.unreadable-1.md"), "{why}");
+                tab.forget_read();
+            }
+            store.delete_draft("u1").unwrap();
+            assert_eq!(kept("u1").unwrap(), "precious");
+
+            // Session restore off: the drafts folder is cleared.
+            let tab = restored_with_draft(&store, "p1", Some(&file));
+            tab.pin_draft();
+            store.clear().unwrap();
+            assert_eq!(kept("p1").unwrap(), "precious");
+            assert_eq!(tab.view().text(), "on disk\n");
+            assert!(tab.notice.is_visible());
+        });
+    }
+
+    /// A draft over a file that now holds NUL bytes is ordinary text; one
+    /// whose file cannot be read keeps its own line endings and looks up the
+    /// encoding later. Needs a display.
+    #[test]
+    fn a_draft_can_be_edited_whatever_its_file_holds() {
+        gtk::test_synced(|| {
+            let tmp = crate::testutil::TempDir::new("over");
+            let store = SessionStore::open(&tmp.path().join("state")).unwrap();
+            let file = tmp.path().join("nul.md");
+            std::fs::write(&file, b"a\0b\n").unwrap();
+            store.write_draft("n1", "my text\n").unwrap();
+            let tab = restored_with_draft(&store, "n1", Some(&file));
+            assert_eq!(tab.view().text(), "my text\n");
+            assert!(tab.is_editable() && tab.view().is_editable() && tab.is_modified());
+            assert_eq!(tab.replaces.get(), Some(ReadOnlyReason::NulBytes));
+
+            store.write_draft("c1", "one\r\ntwo\r\n").unwrap();
+            let tab = restored_with_draft(&store, "c1", Some(&tmp.path().join("gone.md")));
+            assert_eq!(tab.view().text(), "one\r\ntwo\r\n");
+            assert!(tab.file_unread.get());
+            assert_eq!(tab.line_endings.get().insert.as_str(), "\r\n");
         });
     }
 

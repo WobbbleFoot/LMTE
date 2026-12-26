@@ -1,0 +1,16 @@
+# Close tab, Save, and typing while the file is still being written: the tab
+# stays when the new text is not in the file.
+# (An 11 MB file keeps the writer busy long enough.)
+sh python3 -I -c 'open("@OUT@/big.md","w").write("line of text\n"*900000)'
+open @OUT@/big.md
+caret 0
+type A
+action win.close-tab
+respond Save
+wait 40
+type B
+wait 5000
+sh head -c 2 @OUT@/big.md > @OUT@/head.txt
+tabs
+expect-contains ABline of text
+quit

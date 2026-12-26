@@ -1,0 +1,24 @@
+# Logout and shutdown (FAKE_SESSION=1): whatever was typed a moment before is
+# on disk when LMTE lets go of its shutdown inhibitor or GTK answers the
+# logout question; a cancelled shutdown is followed by a new inhibitor; and
+# so is text typed before the application is told to quit without asking.
+wait 1000
+sh grep -q '^monitor' @OUT@/session.log
+sh grep -q '^inhibit shutdown delay' @OUT@/session.log
+type one
+sh echo shutdown >> @OUT@/session-commands
+wait 1000
+sh grep -q "^released \['one'\]" @OUT@/session.log
+sh echo cancel >> @OUT@/session-commands
+wait 1000
+sh test $(grep -c '^inhibit' @OUT@/session.log) = 2
+type -two
+sh echo shutdown >> @OUT@/session-commands
+wait 1000
+sh grep -q "^released \['one-two'\]" @OUT@/session.log
+type -three
+sh echo query-end >> @OUT@/session-commands
+wait 1000
+sh grep -q "^query-end-response \['one-two-three'\]" @OUT@/session.log
+type -four
+exit-app

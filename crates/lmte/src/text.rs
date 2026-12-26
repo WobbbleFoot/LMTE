@@ -368,6 +368,15 @@ pub fn read_only_notice(reason: lmte_file::ReadOnlyReason) -> &'static str {
     }
 }
 
+/// A restored draft is about to replace a file LMTE cannot show exactly.
+pub const REPLACES_DETAIL: &str = "Another program has changed this file: it now has bytes LMTE cannot show or write back. Replacing it with the text in this tab loses them.";
+
+/// Why the window warns that drafts are not being written.
+pub fn drafts_failing(why: &str) -> String {
+    let why = why.trim_end_matches('.');
+    format!("LMTE cannot keep unsaved text for the next start: {why}. Save your files.")
+}
+
 /// Explanation shown before an in-place (non-atomic) save.
 pub fn in_place_detail(reason: lmte_file::InPlaceReason) -> &'static str {
     match reason {

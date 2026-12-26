@@ -60,6 +60,8 @@ pub struct Window {
     /// Built the first time Settings is shown (it holds a font chooser and
     /// costs about 5 ms of start-up on the T480).
     settings_page: RefCell<Option<Rc<SettingsPage>>>,
+    /// Says that unsaved text cannot be kept; built when it first shows.
+    alert: RefCell<Option<(gtk::Box, gtk::Label)>>,
     /// Set once the window may close without asking (its tabs were handled).
     pub closing: Cell<bool>,
     /// Set while [`Window::activate_restored`] activates a restored tab
@@ -79,6 +81,9 @@ enum Refresh {
     Caret,
     Status,
 }
+
+/// An undo or redo of more edits than this starts the match count over.
+const MANY_EDITS: u64 = 100;
 
 /// Before GTK's layout and redraw (HIGH_IDLE + 10 and + 20), so the status
 /// bar changes in the same frame as the text.
@@ -456,6 +461,7 @@ impl Window {
             status,
             find,
             settings_page: RefCell::new(None),
+            alert: RefCell::new(None),
             closing: Cell::new(false),
             defer_load: Cell::new(false),
             status_queued: Cell::new(None),
@@ -648,7 +654,7 @@ impl Window {
         let (w, t) = (Rc::downgrade(self), Rc::downgrade(tab));
         click.connect_pressed(move |_, _, _, _| {
             if let (Some(this), Some(tab)) = (w.upgrade(), t.upgrade()) {
-                this.activate_tab(&tab);
+                this.tab_clicked(&tab);
             }
         });
         tab.main.add_controller(click);
@@ -660,8 +666,7 @@ impl Window {
                 gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space | gdk::Key::KP_Space
             );
             if activate && let (Some(this), Some(tab)) = (w.upgrade(), t.upgrade()) {
-                this.activate_tab(&tab);
-                tab.focus_text();
+                this.tab_clicked(&tab);
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -745,7 +750,7 @@ impl Window {
         let (w, t) = (Rc::downgrade(self), Rc::downgrade(tab));
         tab.view().connect_mode_changed(move |_| {
             if let (Some(this), Some(tab)) = (w.upgrade(), t.upgrade()) {
-                tab.refresh_forced_notice();
+                tab.mode_changed();
                 if this.is_active(&tab) {
                     this.update_status();
                     this.update_actions();
@@ -802,11 +807,19 @@ impl Window {
         tab.scroller().add_controller(scroll);
     }
 
-    fn is_active(&self, tab: &Rc<Tab>) -> bool {
+    pub fn is_active(&self, tab: &Rc<Tab>) -> bool {
         self.active
             .borrow()
             .as_ref()
             .is_some_and(|a| Rc::ptr_eq(a, tab))
+    }
+
+    /// A press on the tab in the strip: shows it, with the caret in its
+    /// text. (GtkStack would give the focus back to the widget that had it
+    /// before the Settings page, which can be another tab's hidden text.)
+    pub fn tab_clicked(self: &Rc<Self>, tab: &Rc<Tab>) {
+        self.activate_tab(tab);
+        tab.focus_text();
     }
 
     pub fn activate_tab(self: &Rc<Self>, tab: &Rc<Tab>) {
@@ -870,6 +883,7 @@ impl Window {
             let ctx = tab.search_context(&self.find.settings);
             ctx.set_highlight(true);
             self.find.set_editable(tab.is_editable());
+            self.find.set_count(tab, None);
         }
         self.update_title();
         self.update_status();
@@ -965,10 +979,15 @@ impl Window {
                 &format!("Cannot open “{}”", t.title()),
                 &why,
             );
+            // Its draft, if there is one, could not be read: it stays.
+            t.draft_written.set(false);
             shell().forget_tab(&t);
             w.remove_tab(&t);
             if w.tabs.borrow().is_empty() {
                 w.new_untitled_tab();
+            }
+            if let Some(t) = w.active_tab() {
+                t.focus_text();
             }
             shell().write_session();
         });
@@ -997,7 +1016,7 @@ impl Window {
                 .reorder_child_after(&tab.item, before.as_ref());
             tab
         };
-        self.activate_tab(&moved);
+        self.tab_clicked(&moved);
         shell().write_session();
         true
     }
@@ -1043,7 +1062,9 @@ impl Window {
                 .await;
                 match choice {
                     0 => {
-                        if !files::save(&this, &tab).await {
+                        // Text typed while the file was written is not in
+                        // it: the tab stays.
+                        if !files::save(&this, &tab).await || tab.is_modified() {
                             return;
                         }
                     }
@@ -1065,6 +1086,34 @@ impl Window {
                 }
             }
         });
+    }
+
+    /// Shows `message` above the text of every tab, or hides it (`None`).
+    pub fn set_alert(&self, message: Option<&str>) {
+        let mut alert = self.alert.borrow_mut();
+        let Some(message) = message else {
+            if let Some((bar, _)) = alert.as_ref() {
+                bar.set_visible(false);
+            }
+            return;
+        };
+        let (bar, label) = alert.get_or_insert_with(|| {
+            let label = gtk::Label::builder()
+                .xalign(0.0)
+                .wrap(true)
+                .hexpand(true)
+                .build();
+            let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            bar.add_css_class("lmte-notice");
+            bar.set_accessible_role(gtk::AccessibleRole::Alert);
+            bar.append(&label);
+            if let Some(root) = self.win.child().and_downcast::<gtk::Box>() {
+                root.insert_child_after(&bar, Some(&self.menu_row));
+            }
+            (bar, label)
+        });
+        label.set_text(message);
+        bar.set_visible(true);
     }
 
     pub fn update_title(&self) {
@@ -1402,8 +1451,8 @@ impl Window {
                 }
             }
             Cmd::CloseWindow => shell().request_close_window(self),
-            Cmd::Undo => self.forward("text.undo"),
-            Cmd::Redo => self.forward("text.redo"),
+            Cmd::Undo => self.undo_redo("text.undo"),
+            Cmd::Redo => self.undo_redo("text.redo"),
             Cmd::Cut => self.forward("clipboard.cut"),
             Cmd::Copy => self.forward("clipboard.copy"),
             Cmd::Paste => self.forward("clipboard.paste"),
@@ -1589,6 +1638,7 @@ impl Window {
         let Some(tab) = self.active_loaded() else {
             return;
         };
+        self.leave_settings();
         let buf = tab.buffer();
         let current = buf.iter_at_mark(&buf.get_insert()).line() + 1;
         let max = buf.line_count();
@@ -1643,15 +1693,25 @@ impl Window {
         self.update_status();
     }
 
+    /// Before a command that acts on the text: shows it, when the Settings
+    /// page covers it.
+    fn leave_settings(&self) {
+        if self.content.visible_child_name().as_deref() != Some("editor") {
+            self.show_settings(false);
+        }
+    }
+
     fn show_find(&self, replace: bool) {
         let Some(tab) = self.active_loaded() else {
             return;
         };
-        if self.content.visible_child_name().as_deref() != Some("editor") {
-            self.show_settings(false);
-        }
-        let selected = editing::selected_text(tab.view());
-        self.find.open(replace, Some(&selected));
+        self.leave_settings();
+        // Ctrl+H (or Ctrl+F) pressed in the bar keeps what was typed there.
+        let typing = self.find.is_open()
+            && gtk::prelude::GtkWindowExt::focus(&self.win)
+                .is_some_and(|f| f.is_ancestor(&self.find.root));
+        let selected = (!typing).then(|| editing::selected_text(tab.view()));
+        self.find.open(replace, selected.as_deref());
         self.find.set_editable(tab.is_editable());
         tab.search_context(&self.find.settings).set_highlight(true);
         self.find.set_count(&tab, None);
@@ -1667,9 +1727,7 @@ impl Window {
     pub fn hide_find(&self) {
         self.find.close();
         for t in self.tabs.borrow().iter() {
-            if let Some(ctx) = t.existing_search_context() {
-                ctx.set_highlight(false);
-            }
+            t.drop_search_context();
         }
         if let Some(t) = self.active_tab() {
             t.focus_text();
@@ -1680,6 +1738,7 @@ impl Window {
         if self.find.find_entry.text().is_empty() {
             self.show_find(false);
         } else {
+            self.leave_settings();
             self.find(forward);
         }
     }
@@ -1698,6 +1757,7 @@ impl Window {
         if self.find.find_entry.text().is_empty() {
             return;
         }
+        self.find.sync_text();
         let ctx = tab.search_context(&self.find.settings);
         let buf = tab.buffer();
         let (sel_start, sel_end) = buf.selection_bounds().unwrap_or_else(|| {
@@ -1727,15 +1787,46 @@ impl Window {
         if !tab.is_editable() || self.find.find_entry.text().is_empty() {
             return;
         }
+        self.find.sync_text();
         let ctx = tab.search_context(&self.find.settings);
         let buf = tab.buffer();
+        // -1 while GtkSourceView still scans the text before the selection;
+        // `replace` itself checks that the selection is a match.
         if let Some((mut s, mut e)) = buf.selection_bounds()
-            && ctx.occurrence_position(&s, &e) > 0
+            && ctx.occurrence_position(&s, &e) != 0
         {
             let replacement = self.find.replace_entry.text();
             let _ = ctx.replace(&mut s, &mut e, &replacement);
         }
         self.find(true);
+    }
+
+    /// Starts the count of the matches over when it has not finished: the
+    /// undo of a large Replace All leaves GtkSourceView one small region to
+    /// scan per match, which it scans in one go, in time that grows with the
+    /// square of their number (4-9 s for 4,945 matches in 1 MB). A new
+    /// context scans the whole text, 100 lines at a time.
+    fn restart_uncounted(&self, tab: &Rc<Tab>) {
+        if let Some(ctx) = tab.existing_search_context()
+            && ctx.occurrences_count() < 0
+        {
+            let highlight = ctx.is_highlight();
+            tab.drop_search_context();
+            tab.search_context(&self.find.settings)
+                .set_highlight(highlight);
+        }
+    }
+
+    /// Undo and redo; many edits at once restart the match count.
+    fn undo_redo(&self, action: &str) {
+        let tab = self.active_loaded();
+        let before = tab.as_ref().map_or(0, |t| t.edits.get());
+        self.forward(action);
+        if let Some(t) = tab
+            && t.edits.get().wrapping_sub(before) > MANY_EDITS
+        {
+            self.restart_uncounted(&t);
+        }
     }
 
     pub fn replace_all(&self) {
@@ -1745,6 +1836,8 @@ impl Window {
         if !tab.is_editable() || self.find.find_entry.text().is_empty() {
             return;
         }
+        self.find.sync_text();
+        self.restart_uncounted(&tab);
         let ctx = tab.search_context(&self.find.settings);
         let _ = ctx.replace_all(&self.find.replace_entry.text());
         self.find.set_count(&tab, None);

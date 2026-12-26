@@ -1,0 +1,17 @@
+# Theme = System inside Flatpak follows the desktop's colour scheme from the
+# settings portal, at start-up and when it changes. Run with FAKE_PORTAL=1
+# SCHEME=dark LMTE_ENV="LMTE_TEST_PORTAL=1 GDK_DEBUG=portals".
+expect-theme dark
+sh echo light > @OUT@/scheme
+expect-theme light
+sh echo dark > @OUT@/scheme
+expect-theme dark
+theme light
+expect-theme light
+sh echo light > @OUT@/scheme
+wait 300
+theme system
+expect-theme light
+theme dark
+expect-theme dark
+quit

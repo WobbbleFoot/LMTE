@@ -1,0 +1,17 @@
+# Unsaved text that cannot be kept (here a drafts folder without write
+# permission, as on a full disk): the window says so, quitting asks instead of
+# dropping it, and all is well once writing works again.
+type precious
+sh chmod 500 @OUT@/env/state/lmte-test @OUT@/env/state/lmte-test/drafts
+type -text
+wait 3000
+expect-notice cannot keep unsaved text
+action app.quit
+respond Cancel
+expect-tabs 1
+expect-contains precious-text
+sh chmod 700 @OUT@/env/state/lmte-test @OUT@/env/state/lmte-test/drafts
+wait 7000
+expect-notice none
+sh grep -q 'precious-text' @OUT@/env/state/lmte-test/drafts/*.md
+quit

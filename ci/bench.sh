@@ -590,8 +590,10 @@ section_show() {
         say ""
         say "## show renderer=$r (ten-tab session, its 1 MB tab)"
         for run in $(seq 1 "$([ -n "$ARMS" ] && echo 1 || echo "$RUNS")"); do
+            RUN_TAG=-$run # each launch keeps its log (pairs set their own)
             SESSION_INI=$ini SESSION_DRAFTS=$OUT/docs/drafts paired "$r" show LMTE_BENCH_SHOW="${SHOW_TAB:-1}"
         done
+        RUN_TAG=
     done
 }
 
