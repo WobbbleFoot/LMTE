@@ -47,6 +47,16 @@ if [ -z "${LMTE_CI_SKIP_DATA:-}" ]; then
     else
         echo "xmllint not installed; skipped"
     fi
+    # The Flatpak's crate list is generated from Cargo.lock.
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I packaging/flatpak/cargo-sources.py Cargo.lock |
+            cmp - packaging/flatpak/cargo-sources.json ||
+            { echo "packaging/flatpak/cargo-sources.json does not match Cargo.lock; run" \
+                "packaging/flatpak/cargo-sources.py Cargo.lock > packaging/flatpak/cargo-sources.json" >&2
+              exit 1; }
+    else
+        echo "python3 not installed; cargo-sources.json not checked"
+    fi
 fi
 
 step "all checks passed"

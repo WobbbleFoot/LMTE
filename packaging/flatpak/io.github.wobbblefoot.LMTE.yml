@@ -1,0 +1,56 @@
+# Build and install for the current user:
+#   flatpak-builder --user --install --force-clean build-dir \
+#       io.github.wobbblefoot.LMTE.yml
+# cargo-sources.json comes from Cargo.lock; after a dependency change run
+#   ./cargo-sources.py ../../Cargo.lock > cargo-sources.json
+id: io.github.wobbblefoot.LMTE
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: lmte
+separate-locales: false
+
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # GTK draws with Vulkan or OpenGL.
+  - --device=dri
+  # A text editor opens and saves files anywhere, follows links to files
+  # beside a document and reopens its tabs by path after a restart.
+  - --filesystem=host
+  # Not part of "host"; other programs leave Markdown files there.
+  - --filesystem=/tmp
+  # No --share=network: LMTE makes no connections. Web and mail links go to
+  # the desktop's OpenURI portal.
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  # The release profile already strips symbols.
+  no-debuginfo: true
+  env:
+    CARGO_HOME: /run/build/lmte/cargo
+    CARGO_NET_OFFLINE: 'true'
+
+modules:
+  - name: lmte
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --frozen
+      - install -Dm755 target/release/lmte -t /app/bin
+      - install -Dm644 data/${FLATPAK_ID}.desktop -t /app/share/applications
+      - install -Dm644 data/${FLATPAK_ID}.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 data/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 data/icons/hicolor/symbolic/apps/${FLATPAK_ID}-symbolic.svg -t /app/share/icons/hicolor/symbolic/apps
+      - install -Dm644 data/fonts/* -t /app/share/lmte/fonts
+      - install -Dm644 LICENSE THIRD_PARTY_NOTICES data/fonts/*.txt -t /app/share/licenses/${FLATPAK_ID}
+    sources:
+      - type: git
+        url: https://github.com/WobbbleFoot/LMTE.git
+        tag: v0.1.0
+        # PLACEHOLDER: all zeros, so the build fails. Put the full commit id
+        # of v0.1.0 here once the tag exists.
+        commit: '0000000000000000000000000000000000000000'
+      - cargo-sources.json
