@@ -290,7 +290,6 @@ mod tests {
     /// that lists the draft is written before the next draft.
     #[test]
     fn failed_writes_are_reported_and_made_up_for() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = crate::testutil::TempDir::new("persist-fail");
         let dir = tmp.path().join("state");
         let (tx, health) = mpsc::channel();
@@ -298,22 +297,29 @@ mod tests {
             let _ = tx.send(h);
         })
         .unwrap();
-        let mode = |m| {
-            for d in [&dir, &dir.join("drafts")] {
-                std::fs::set_permissions(d, std::fs::Permissions::from_mode(m)).unwrap();
-            }
+        // A file in the folder's place stops every write, also for root (the
+        // CI containers), which permissions would not.
+        let away = tmp.path().join("away");
+        let block = || {
+            std::fs::rename(&dir, &away).unwrap();
+            std::fs::write(&dir, "").unwrap();
         };
-        mode(0o500);
+        let unblock = || {
+            std::fs::remove_file(&dir).unwrap();
+            std::fs::rename(&away, &dir).unwrap();
+        };
+        block();
         p.save_session(session_with(&["t1"]));
         p.write_draft("t1", "one".into());
         p.write_draft("t1", "two".into());
         let why = p.flush().expect_err("nothing could be written");
-        assert!(why.contains("ermission"), "{why}");
+        assert!(!why.is_empty());
         let wait = Duration::from_secs(10);
-        assert_eq!(health.recv_timeout(wait), Ok(Some(why)));
+        // (The first failure is reported; `flush` gives the newest reason.)
+        assert!(matches!(health.recv_timeout(wait), Ok(Some(w)) if !w.is_empty()));
 
         // Room again: the next draft brings the session along.
-        mode(0o700);
+        unblock();
         p.write_draft("t1", "three".into());
         assert_eq!(health.recv_timeout(wait), Ok(None));
         assert_eq!(p.store().read_draft("t1").unwrap(), "three");
@@ -323,10 +329,10 @@ mod tests {
         }
 
         // Without another edit it is tried again after a while.
-        mode(0o500);
+        block();
         p.write_draft("t1", "four".into());
         assert!(matches!(health.recv_timeout(wait), Ok(Some(_))));
-        mode(0o700);
+        unblock();
         assert_eq!(health.recv_timeout(wait), Ok(None));
         assert_eq!(p.store().read_draft("t1").unwrap(), "four");
         p.flush().unwrap();
