@@ -919,6 +919,15 @@ fn probe_dir(dir: &Path, owner: Option<u32>) -> io::Result<Option<Probe>> {
     Ok(Some(Probe { uid, can_chown }))
 }
 
+/// The id (`"uid"` or `"gid"`) shown for owners that are not mapped into this
+/// user namespace; 65534 unless the system was configured otherwise.
+fn overflow_id(kind: &str) -> u32 {
+    fs::read_to_string(format!("/proc/sys/kernel/overflow{kind}"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(65534)
+}
+
 /// Our uid, learned from a file created in the temp directory (std has no
 /// getuid). Falls back to the owner of /proc/self.
 fn process_uid() -> io::Result<u32> {
@@ -983,6 +992,9 @@ struct LinkFacts {
     dir_mode: u32,
     /// The uid following the link.
     our_uid: u32,
+    /// What the kernel reports for an owner that has no uid in this user
+    /// namespace ([`overflow_id`]).
+    overflow_uid: u32,
 }
 
 const S_ISVTX: u32 = 0o1000;
@@ -990,11 +1002,13 @@ const S_IWOTH: u32 = 0o0002;
 
 /// The kernel's `may_follow_link` (fs/namei.c, `fs.protected_symlinks = 1`):
 /// a link in a sticky, world-writable directory (such as /tmp) is followed only
-/// by the link's owner, or when the directory's owner also owns the link.
+/// by the link's owner, or when the directory's owner also owns the link. Inside
+/// a user namespace (Flatpak, rootless containers) root and every other user
+/// show the same overflow uid, so two of those do not count as the same owner.
 fn may_follow_link(f: &LinkFacts) -> bool {
     f.link_uid == f.our_uid
         || f.dir_mode & (S_ISVTX | S_IWOTH) != (S_ISVTX | S_IWOTH)
-        || f.dir_uid == f.link_uid
+        || (f.dir_uid == f.link_uid && f.link_uid != f.overflow_uid)
 }
 
 /// Why a save was refused: its path goes through `link`, a link another
@@ -1130,6 +1144,7 @@ fn resolve_as(path: &Path, our_uid: u32) -> io::Result<Target> {
                 dir_uid: dir.uid(),
                 dir_mode: dir.mode(),
                 our_uid,
+                overflow_uid: overflow_id("uid"),
             };
             if !may_follow_link(&facts) {
                 return Err(refused_link(&cand));
@@ -1841,9 +1856,32 @@ mod tests {
                 dir_uid,
                 dir_mode,
                 our_uid,
+                overflow_uid: 65534,
             };
             assert_eq!(may_follow_link(&f), want, "{f:?}");
         }
+    }
+
+    /// In a user namespace every owner but ours reads as the overflow uid:
+    /// equal owners of the link and its folder then prove nothing.
+    #[test]
+    fn unknown_owners_are_not_the_same_owner() {
+        let f = LinkFacts {
+            link_uid: 65534,
+            dir_uid: 65534,
+            dir_mode: 0o1777,
+            our_uid: 1000,
+            overflow_uid: 65534,
+        };
+        assert!(!may_follow_link(&f));
+        assert!(may_follow_link(&LinkFacts {
+            dir_mode: 0o755,
+            ..f
+        }));
+        assert!(may_follow_link(&LinkFacts {
+            link_uid: 1000,
+            ..f
+        }));
     }
 
     #[test]
