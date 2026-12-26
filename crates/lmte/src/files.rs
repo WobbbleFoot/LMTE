@@ -216,7 +216,7 @@ pub async fn open_paths(
     let mut last = None;
     for path in paths {
         if let Some((w, t)) = shell().find_open(&path) {
-            w.activate_tab(&t);
+            w.tab_clicked(&t);
             w.win.present();
             last = Some(t);
             continue;
@@ -250,7 +250,7 @@ pub async fn open_paths(
         }
         // It may have been opened while it loaded.
         if let Some((w, t)) = shell().find_open(&path) {
-            w.activate_tab(&t);
+            w.tab_clicked(&t);
             last = Some(t);
             continue;
         }

@@ -1,0 +1,21 @@
+# Replace while GtkSourceView still counts the matches of a 1 MB file: no
+# match is skipped, and Replace all right after the undo of a counted Replace
+# all does not hold the window much longer than the first one did.
+open @FIXTURES@/large-1mb.md
+caret 500000
+find-enter to
+replace-with TU
+replace-one
+expect-contains TU
+focus-text
+key <Control>z
+stall 60000 replace-all to tu
+match-count No results
+focus-text
+stall 60000 action win.undo
+stall 60000 replace-all to tu
+match-count No results
+focus-text
+stall 60000 action win.undo
+expect-text @FIXTURES@/large-1mb.md
+quit

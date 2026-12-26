@@ -1,0 +1,30 @@
+# Find and replace right after typing, and the match counter of the shown tab.
+type foo bar foo bar foo
+caret 0
+find-enter foo
+selected foo
+match-count 1 of 3
+# Enter before the search delay has passed looks for the new word.
+find-enter bar
+selected bar
+match-count 1 of 2
+# Another tab with another count: the counter follows the shown tab.
+new-tab
+type bar
+key <Control>f
+match-count 1 match
+tab 0
+match-count 2 matches
+# Ctrl+H with the focus in the bar keeps what was typed there.
+caret 0
+find-enter foo
+selected foo
+find-type bar
+key <Control>h
+find-text bar
+# Focus in the text: the selection is looked for, as before.
+select 0 3
+focus-text
+key <Control>h
+find-text foo
+quit

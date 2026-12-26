@@ -832,10 +832,22 @@ impl Tab {
             let Some(win) = tab.window.borrow().upgrade() else {
                 return;
             };
-            win.find_bar().set_count(&tab, None);
+            // Every tab searches for the same words: only the shown one's
+            // count belongs in the bar.
+            if win.is_active(&tab) {
+                win.find_bar().set_count(&tab, None);
+            }
         });
         *self.search.borrow_mut() = Some(ctx.clone());
         ctx
+    }
+
+    /// Forgets the search in this tab (its highlight goes too). The next
+    /// [`Tab::search_context`] scans the text afresh.
+    pub fn drop_search_context(&self) {
+        if let Some(ctx) = self.search.borrow_mut().take() {
+            ctx.set_highlight(false);
+        }
     }
 
     pub fn existing_search_context(&self) -> Option<sourceview5::SearchContext> {
@@ -916,6 +928,13 @@ mod tests {
             );
             // The same context is handed out again.
             assert_eq!(tab.search_context(&settings), ctx);
+
+            // Dropped, it is really gone: one kept alive would go on
+            // scanning every edit.
+            let weak = ctx.downgrade();
+            drop(ctx);
+            tab.drop_search_context();
+            assert!(weak.upgrade().is_none());
 
             // A context created after a switch to dark starts dark.
             let later = Tab::new("t2".into());
