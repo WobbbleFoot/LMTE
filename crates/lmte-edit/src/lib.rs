@@ -185,7 +185,8 @@ pub fn link_at(text: &str, caret: usize) -> Option<(CharRange, String, String)> 
 /// Inserts `[label](url)` replacing the selection, or replaces the link at the
 /// caret when `existing` is given.
 ///
-/// Brackets in the label are escaped; a url with spaces or parentheses is
+/// Brackets in the label are escaped, except in code spans, images and raw
+/// HTML; the unchanged text of an existing link is kept as written. A url with spaces or parentheses is
 /// written as `<url>`. Line breaks in either become spaces. An empty label uses
 /// the url. Replacing a reference link with an unchanged url keeps the
 /// reference; a title is kept. The caret ends up after the link.

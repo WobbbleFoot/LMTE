@@ -165,11 +165,20 @@ fn one_line(s: &str) -> String {
     s.replace("\r\n", " ").replace(['\n', '\r'], " ")
 }
 
-/// Link text with brackets escaped and no trailing escaping backslash.
+/// Link text with brackets escaped and no trailing escaping backslash. Brackets
+/// in code spans, images and raw HTML are part of those and stay.
 fn escape_label(label: &str) -> String {
+    let atoms = if label.contains(['[', ']']) {
+        atoms(label)
+    } else {
+        Vec::new()
+    };
     let mut out = String::with_capacity(label.len() + 4);
-    for c in label.chars() {
-        if (c == '[' || c == ']') && !escaping_backslash_before(&out, out.len()) {
+    for (i, c) in label.char_indices() {
+        if (c == '[' || c == ']')
+            && !atoms.iter().any(|a| a.contains(&i))
+            && !escaping_backslash_before(&out, out.len())
+        {
             out.push('\\');
         }
         out.push(c);
@@ -178,6 +187,18 @@ fn escape_label(label: &str) -> String {
         out.push('\\');
     }
     out
+}
+
+/// Code spans, images and raw HTML in a one-line link text.
+fn atoms(label: &str) -> Vec<Range<usize>> {
+    // A letter in front keeps it a paragraph whatever it starts with.
+    let line = format!("x{label}");
+    Doc::parse(&line)
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::Code | NodeKind::Image | NodeKind::Html))
+        .map(|n| n.full.start - 1..n.full.end - 1)
+        .collect()
 }
 
 /// A link destination: bare when CommonMark allows it, else `<...>`.
@@ -262,6 +283,13 @@ pub(crate) fn insert_link(
             .iter()
             .find(|n| !n.in_image && n.full == (s..e) && matches!(n.kind, NodeKind::Link { .. }))
     });
+    // An unchanged text stays exactly as written: it already works as link text.
+    let source = node
+        .filter(|n| !n.is_atomic())
+        .and_then(|n| n.inner.clone())
+        .map(|i| &text[i])
+        .filter(|old| one_line(old) == label);
+    let label_source = source.map_or_else(|| escape_label(&label), str::to_string);
     let new = match node.map(|n| &n.kind) {
         Some(NodeKind::Link { ty, dest, id, .. })
             if matches!(
@@ -269,7 +297,7 @@ pub(crate) fn insert_link(
                 LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
             ) && *dest == url =>
         {
-            format!("[{}][{}]", escape_label(&label), id)
+            format!("[{label_source}][{id}]")
         }
         Some(NodeKind::Link {
             ty: LinkType::Autolink,
@@ -279,13 +307,12 @@ pub(crate) fn insert_link(
         }
         Some(NodeKind::Link { title, .. }) if !title.is_empty() => {
             format!(
-                "[{}]({} {})",
-                escape_label(&label),
+                "[{label_source}]({} {})",
                 format_dest(&url),
                 format_title(title)
             )
         }
-        _ => format!("[{}]({})", escape_label(&label), format_dest(&url)),
+        _ => format!("[{label_source}]({})", format_dest(&url)),
     };
     let mut edits = Edits::new();
     edits.replace(s..e, new);

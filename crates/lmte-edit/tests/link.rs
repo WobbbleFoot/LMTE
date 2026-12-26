@@ -40,6 +40,39 @@ fn links(text: &str) -> Vec<(String, String, String)> {
     out
 }
 
+fn images(text: &str) -> usize {
+    Parser::new_ext(text, common::options())
+        .filter(|ev| matches!(ev, Event::Start(Tag::Image { .. })))
+        .count()
+}
+
+/// Changing only the address keeps the link text as written.
+#[test]
+fn a_new_address_keeps_images_and_code_in_the_text() {
+    for (label, dest) in [
+        ("![CI](https://img.example/a.svg)", "https://ci.example"),
+        ("`arr[0]`", "u"),
+        ("a [b] <i title=\"[\">c</i>", "u"),
+    ] {
+        let text = format!("x [{label}]({dest}) y");
+        let (range, l, _) = link_at(&text, 3).unwrap();
+        assert_eq!(l, label);
+        let r = insert_link(&text, Selection::caret(3), &l, "https://new", Some(range));
+        assert_eq!(r.apply(&text), format!("x [{label}](https://new) y"));
+    }
+}
+
+#[test]
+fn new_text_escapes_brackets_only_outside_code_and_images() {
+    assert_eq!(ins("«`arr[0]`»", "`arr[0]`", "u"), "[`arr[0]`](u)‸");
+    assert_eq!(
+        ins("‸", "![a [b]](p.png) c] `d]` \\`e]", "u"),
+        "[![a [b]](p.png) c\\] `d]` \\`e\\]](u)‸"
+    );
+    // Text that only looks like a definition or a block is still text.
+    assert_eq!(ins("‸", "# [a]: `]`", "u"), "[# \\[a\\]: `]`](u)‸");
+}
+
 #[test]
 fn finds_inline_link() {
     let want = Some((4..22, "docs".to_string(), "http://x.y".to_string()));
@@ -227,6 +260,12 @@ fn link_at_then_insert_round_trips() {
         "<http://x.y>",
         "[t](u \"title\")",
         "[ä](ö)",
+        "[![CI](https://img.example/a.svg)](https://ci.example)",
+        "[![CI][badge]](u)\n\n[badge]: /b.svg",
+        "[`arr[0]`](u)",
+        "[a [b] ![i\\]](p) `c[`](u)",
+        "> [a\n> b [c]](u)",
+        "<http://x.y/[a>",
     ] {
         let (range, label, url) = link_at(text, 1 + text.find('[').unwrap_or(1)).unwrap();
         let r = insert_link(
@@ -238,6 +277,7 @@ fn link_at_then_insert_round_trips() {
         );
         let out = r.apply(text);
         assert_eq!(links(&out), links(text), "{text:?} -> {out:?}");
+        assert_eq!(images(&out), images(text), "{text:?} -> {out:?}");
     }
 }
 
