@@ -239,6 +239,24 @@ pub fn follow_gtk_scheme(
     }))
 }
 
+/// Turns GTK's animations off for LMTE's own windows and keeps them off when
+/// the desktop's setting changes later (DESIGN.md "Motion"). Called before
+/// any window exists: a scrolled window reads the setting when it is mapped.
+pub fn animations_off(settings: &gtk::Settings) -> glib::SignalHandlerId {
+    settings.set_gtk_enable_animations(false);
+    settings.connect_gtk_enable_animations_notify(|s| {
+        if s.is_gtk_enable_animations() {
+            s.set_gtk_enable_animations(false);
+        }
+    })
+}
+
+/// `LMTE_ANIMATIONS=1` leaves the desktop's setting alone, so ci/bench.sh can
+/// compare both with one binary; only a test instance reads it.
+pub fn keep_animations(test_instance: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    test_instance && value.is_some_and(|v| v == "1")
+}
+
 /// The find bar's match highlight: the `search-match` style of the scheme
 /// Syntax view uses (Adwaita or Adwaita-dark, DESIGN.md), falling back to
 /// GtkSourceView's classic schemes. Formatted view and Plain mode give the
@@ -564,6 +582,33 @@ mod tests {
             settings.disconnect(id);
             settings.set_property_from_value(SCHEME, &before);
         });
+    }
+
+    /// Animations are off, and stay off when the setting changes. Needs a
+    /// display.
+    #[test]
+    fn animations_stay_off() {
+        gtk::test_synced(|| {
+            let settings = gtk::Settings::default().expect("a display");
+            let before = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            let id = animations_off(&settings);
+            assert!(!settings.is_gtk_enable_animations());
+            settings.set_gtk_enable_animations(true);
+            assert!(!settings.is_gtk_enable_animations());
+            settings.disconnect(id);
+            settings.set_gtk_enable_animations(before);
+        });
+    }
+
+    #[test]
+    fn only_a_test_instance_can_keep_animations() {
+        let v = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert!(keep_animations(true, v("1")));
+        assert!(!keep_animations(false, v("1")));
+        assert!(!keep_animations(true, v("0")));
+        assert!(!keep_animations(true, v("")));
+        assert!(!keep_animations(true, None));
     }
 
     /// Both themes have a visible match style, and they differ (a light

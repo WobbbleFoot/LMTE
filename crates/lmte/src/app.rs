@@ -276,6 +276,10 @@ impl Shell {
         this.refresh_theme();
         if let Some(gtk_settings) = gtk::Settings::default() {
             theme::follow_gtk_scheme(&gtk_settings, || shell().dark.get());
+            let keep = std::env::var_os("LMTE_ANIMATIONS");
+            if !theme::keep_animations(is_test_instance(), keep.as_deref()) {
+                theme::animations_off(&gtk_settings);
+            }
         }
         trace::phase("theme");
         this.install_app_actions();
