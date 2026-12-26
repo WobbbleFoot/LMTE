@@ -165,7 +165,7 @@ fn heading_text_stays_text() {
     ] {
         assert_eq!(clear(heading), want, "{heading:?}");
         let quoted = format!("> {heading}");
-        let want = format!("{want}");
+        let want = want.to_string();
         assert_eq!(clear(&quoted), want, "{quoted:?}");
     }
     // Also when inline markers in front of the number go with the hashes.
