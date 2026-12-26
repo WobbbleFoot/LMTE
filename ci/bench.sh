@@ -18,6 +18,11 @@
 #            files generated into OUTDIR, for each renderer: first paint,
 #            settled, longest stall, jumps, 2 s of scrolling, 30 keys.
 #   scroll   LMTE_BENCH_OPEN on the 1 MB file only, for each renderer.
+#   typing-code  LMTE_BENCH_TYPING at the middle of one 190 KB Rust code
+#            block (doc-code-190k.md, generated into OUTDIR).
+#   replace  LMTE_BENCH_REPLACE on the 1 MB file: Replace All and its undo.
+#   show     RUNS launches per renderer that restore the ten-tab session
+#            below and show its 1 MB tab (LMTE_BENCH_SHOW).
 #   session  RUNS launches per renderer that restore a session of ten tabs:
 #            doc-100k.md (active), the 1 MB fixture, an Untitled draft, the
 #            5 MB-on-one-line file and six small documents. main() to first
@@ -39,7 +44,8 @@
 #               "default" leaves the variable unset)
 #   RUNS        startup launches per renderer (10); RSS_RUNS (3)
 #   LMTE_BIN_B  a second binary (it may be the same file): `startup` and
-#               `session` then launch the two one after the other after
+#               `session` (and `typing`, `typing-code`, `replace` and `show`,
+#               RUNS pairs) then launch the two one after the other after
 #               each gate, alternating which goes first, so both meet the
 #               same load. LMTE_ENV_A / LMTE_ENV_B add VAR=VALUE words for
 #               each. Raw logs and results are kept per binary (`-a`, `-b`).
@@ -54,6 +60,9 @@
 #   RUN_IDLE    a typing/open/scroll run during which the CPU was less than
 #               this % idle (60; LMTE itself uses about 12 %) is repeated, up
 #               to RETRIES (3) more times
+#   TYPING_DOC, TYPING_OFFSETS  the document `typing` uses and the character
+#               offsets it types at (LMTE_BENCH_OFFSETS; default: a paragraph
+#               at the top and in the middle, a table cell, a code line)
 #   SIZE, SCALE logical monitor size and scale (1280x860, 1)
 #   TIMEOUT     seconds per benchmark launch (300)
 set -u
@@ -108,6 +117,27 @@ n = 5 * 1024 * 1024
 small = (pathlib.Path(sys.argv[1]).parent / "agent-plan.md").read_text(encoding="utf-8")
 for i in range(1, 7):
     (out / f"doc-small-{i}.md").write_text(f"# Small {i}\n\n" + small, encoding="utf-8")
+kinds = ["u8", "u16", "u32", "u64", "usize", "i64"]
+code, n, i = ["```rust\n"], 0, 0
+while n < 190 * 1024:
+    k = kinds[i % len(kinds)]
+    line = [
+        f"/// Adds {i} to every item of a slice.\n",
+        f"pub fn step_{i}(items: &mut [{k}]) -> Option<{k}> {{\n",
+        f"    let mut sum = 0; // round {i}\n",
+        f"    for x in items.iter_mut() {{ *x += {i % 200}; sum += *x; }}\n",
+        f"    if sum > {i * 7} {{ return Some(sum); }}\n",
+        f"    println!(\"step {{}} of {i}\", sum);\n",
+        "    None\n",
+        "}\n",
+    ][i % 8]
+    code.append(line)
+    n += len(line)
+    i += 1
+code.append("```\n")
+(out / "doc-code-190k.md").write_text("".join(code), encoding="utf-8")
+# A line end in the middle of the block, in characters.
+(out / "doc-code-190k.offset").write_text(str(len("".join(code[: len(code) // 2])) - 1))
 drafts = out / "drafts"
 drafts.mkdir(exist_ok=True)
 (drafts / "bench-draft.md").write_text(src[:src.rfind("\n", 0, 20 * 1024) + 1], encoding="utf-8")
@@ -123,6 +153,7 @@ EOF
         RSS_RUNS=$RSS_RUNS IDLE_MIN=$IDLE_MIN IDLE_SECS=$IDLE_SECS IDLE_WAIT=$IDLE_WAIT \
         TIMEOUT=$TIMEOUT RUN_IDLE=$RUN_IDLE RETRIES=$RETRIES LMTE_BIN=$BIN \
         WARMUP=$WARMUP RSS_EMPTY=$RSS_EMPTY LMTE_BIN_B=${LMTE_BIN_B:-} \
+        TYPING_DOC=${TYPING_DOC:-} TYPING_OFFSETS=${TYPING_OFFSETS:-} \
         LMTE_ENV_A=${LMTE_ENV_A:-} LMTE_ENV_B=${LMTE_ENV_B:-} \
         dbus-run-session --config-file="$OUT/bus.conf" -- "$0" --inside "$OUT" $SECTIONS
     cat "$OUT/results.txt"
@@ -336,7 +367,7 @@ section_rss() {
 bench_run() {
     local r=$1 tag=$2
     shift 2
-    local log=$OUT/raw/$tag-$r.log gate i1 t1 i2 t2 a b c d e f g h during try=0
+    local log=$OUT/raw/$tag-$r${SFX:-}${RUN_TAG:-}.log gate i1 t1 i2 t2 a b c d e f g h during try=0
     while :; do
         try=$((try + 1))
         gate=$(quiet)
@@ -359,13 +390,51 @@ bench_run() {
     grep 'LMTE-BENCH' "$log" | grep -v 'LMTE-BENCH done' | sed 's/^LMTE-BENCH //'
 }
 
+# paired RENDERER TAG VAR=VALUE...: one bench_run, or with LMTE_BIN_B RUNS
+# of each binary, one after the other, alternating which goes first.
+paired() {
+    local r=$1 tag=$2 run arm
+    shift 2
+    [ -n "$ARMS" ] || { bench_run "$r" "$tag" "$@" > /dev/null; return; }
+    for run in $(seq 1 "$RUNS"); do
+        for arm in $(arm_order "$run"); do
+            arm_set "$arm"
+            RUN_TAG=-$run
+            say "binary $arm, run $run: $CUR_BIN ${CUR_ENV:+($CUR_ENV)} load $(cut -d' ' -f1 /proc/loadavg)"
+            bench_run "$r" "$tag" "$@" > /dev/null
+        done
+    done
+    RUN_TAG=
+    arm_set one
+}
+
 section_typing() {
+    local r doc=${TYPING_DOC:-$FIXTURE} vars=()
+    [ -n "${TYPING_OFFSETS:-}" ] && vars=("LMTE_BENCH_OFFSETS=$TYPING_OFFSETS")
+    for r in $RENDERERS; do
+        say ""
+        say "## typing renderer=$r ($(basename "$doc"))"
+        paired "$r" typing LMTE_BENCH_TYPING="$doc" LMTE_BENCH_KEYS="${LMTE_BENCH_KEYS:-300}" \
+            LMTE_BENCH_SETTLE_KEYS=20 ${vars[@]+"${vars[@]}"}
+    done
+}
+
+section_typing_code() {
     local r
     for r in $RENDERERS; do
         say ""
-        say "## typing renderer=$r (large-1mb.md)"
-        bench_run "$r" typing LMTE_BENCH_TYPING="$FIXTURE" LMTE_BENCH_KEYS=300 \
-            LMTE_BENCH_SETTLE_KEYS=20 > /dev/null
+        say "## typing-code renderer=$r (doc-code-190k.md)"
+        paired "$r" typing-code LMTE_BENCH_TYPING="$OUT/docs/doc-code-190k.md" LMTE_BENCH_KEYS=300 \
+            LMTE_BENCH_SETTLE_KEYS=20 LMTE_BENCH_OFFSETS="$(cat "$OUT/docs/doc-code-190k.offset")"
+    done
+}
+
+section_replace() {
+    local r
+    for r in $RENDERERS; do
+        say ""
+        say "## replace renderer=$r (large-1mb.md)"
+        paired "$r" replace LMTE_BENCH_REPLACE="$FIXTURE"
     done
 }
 
@@ -432,9 +501,9 @@ windows=1
     done
 }
 
-# A session of ten tabs (see the header): first frame and memory.
-section_session() {
-    local r run log line ff rss i ini
+# The session file of ten tabs (see the header), in `ini`.
+ten_tabs() {
+    local i
     ini="[window-0]
 tabs=10
 active=0
@@ -469,6 +538,12 @@ tab-$((i + 3))-caret=0
 version=1
 windows=1
 "
+}
+
+# First frame and memory of the ten-tab session.
+section_session() {
+    local r run log line ff rss ini
+    ten_tabs
     local arm f e2f
     for r in $RENDERERS; do
         say ""
@@ -507,9 +582,24 @@ windows=1
     arm_set one
 }
 
+# The 1 MB tab of the ten-tab session, shown for the first time.
+section_show() {
+    local r run ini
+    ten_tabs
+    for r in $RENDERERS; do
+        say ""
+        say "## show renderer=$r (ten-tab session, its 1 MB tab)"
+        for run in $(seq 1 "$([ -n "$ARMS" ] && echo 1 || echo "$RUNS")"); do
+            SESSION_INI=$ini SESSION_DRAFTS=$OUT/docs/drafts paired "$r" show LMTE_BENCH_SHOW="${SHOW_TAB:-1}"
+        done
+    done
+}
+
 for s in $SECTIONS; do
     case $s in
         startup | rss | typing | open | scroll | restore | session) "section_$s" ;;
+        replace | show) "section_$s" ;;
+        typing-code) section_typing_code ;;
         *) say "unknown section $s" ;;
     esac
 done

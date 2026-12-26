@@ -65,7 +65,24 @@ pub struct Window {
     /// Set while [`Window::activate_restored`] activates a restored tab
     /// whose text is read after the first frame.
     defer_load: Cell<bool>,
+    /// A status-bar refresh is queued ([`Window::queue_status`]).
+    status_queued: Cell<Option<Refresh>>,
+    /// Self-test: how often the status bar was refreshed.
+    #[cfg(debug_assertions)]
+    status_refreshes: Cell<u32>,
 }
+
+/// What the queued status-bar refresh covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Refresh {
+    /// Ln and Col.
+    Caret,
+    Status,
+}
+
+/// Before GTK's layout and redraw (HIGH_IDLE + 10 and + 20), so the status
+/// bar changes in the same frame as the text.
+const STATUS_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
 
 fn menu_model() -> gio::Menu {
     let bar = gio::Menu::new();
@@ -441,6 +458,9 @@ impl Window {
             settings_page: RefCell::new(None),
             closing: Cell::new(false),
             defer_load: Cell::new(false),
+            status_queued: Cell::new(None),
+            #[cfg(debug_assertions)]
+            status_refreshes: Cell::new(0),
         });
         this.install_actions();
         this.install_capture_shortcuts();
@@ -700,7 +720,7 @@ impl Window {
                 tab.edits.set(tab.edits.get().wrapping_add(1));
                 shell().tab_changed(&tab);
                 if this.is_active(&tab) {
-                    this.update_status();
+                    this.queue_status(Refresh::Status);
                 }
             }
         });
@@ -719,7 +739,7 @@ impl Window {
             if let (Some(this), Some(tab)) = (w.upgrade(), t.upgrade())
                 && this.is_active(&tab)
             {
-                this.update_caret();
+                this.queue_status(Refresh::Caret);
             }
         });
         let (w, t) = (Rc::downgrade(self), Rc::downgrade(tab));
@@ -1057,6 +1077,8 @@ impl Window {
     }
 
     fn update_caret(&self) {
+        #[cfg(debug_assertions)]
+        self.status_refreshes.set(self.status_refreshes.get() + 1);
         let Some(tab) = self.active_tab() else { return };
         let Some(view) = tab.loaded_view() else {
             self.status.ln_col.set_text("");
@@ -1081,6 +1103,40 @@ impl Window {
         self.status
             .link
             .set_tooltip_text(Some(&link).filter(|l| !l.is_empty()).map(|l| l.as_str()));
+    }
+
+    /// Refreshes the status bar once before the next frame, however many
+    /// edits and caret moves come first: Replace All and its undo make
+    /// thousands of each in one dispatch.
+    fn queue_status(self: &Rc<Self>, what: Refresh) {
+        let queued = self.status_queued.get();
+        self.status_queued.set(queued.max(Some(what)));
+        if queued.is_some() {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        glib::idle_add_local_full(STATUS_PRIORITY, move || {
+            if let Some(this) = w.upgrade() {
+                crate::bench::status_refresh(|| match this.status_queued.take() {
+                    Some(Refresh::Status) => this.update_status(),
+                    Some(Refresh::Caret) => this.update_caret(),
+                    None => {}
+                });
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// Self-test: a status-bar refresh has not run yet.
+    #[cfg(debug_assertions)]
+    pub fn status_is_queued(&self) -> bool {
+        self.status_queued.get().is_some()
+    }
+
+    /// Self-test: status-bar refreshes so far (every one sets Ln and Col).
+    #[cfg(debug_assertions)]
+    pub fn status_refreshes(&self) -> u32 {
+        self.status_refreshes.get()
     }
 
     pub fn update_status(&self) {
@@ -1599,6 +1655,13 @@ impl Window {
         self.find.set_editable(tab.is_editable());
         tab.search_context(&self.find.settings).set_highlight(true);
         self.find.set_count(&tab, None);
+    }
+
+    /// Benchmarks and self-test: opens Find and Replace filled in.
+    pub fn open_replace(&self, find: &str, with: &str) {
+        self.show_find(true);
+        self.find.open(true, Some(find));
+        self.find.replace_entry.set_text(with);
     }
 
     pub fn hide_find(&self) {
