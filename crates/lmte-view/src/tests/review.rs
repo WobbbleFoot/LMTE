@@ -1195,6 +1195,209 @@ fn perf_undo_cost_split() {
     });
 }
 
+/// The undo and redo of a Replace All in a window, as GTK does them and with
+/// the caret told once (release, ignored; presents a window: private headless
+/// compositor only): the call, the first frame after it, the longest dispatch
+/// until every line is laid out, and how far that moves the line in view.
+#[test]
+#[ignore]
+fn perf_undo_in_a_window() {
+    if !super::frame_bench::private_display() {
+        return;
+    }
+    gtk::test_synced(|| {
+        let s = megabyte(false);
+        let laid_out = || {
+            // (After GTK's line validation, which runs before other idles.)
+            let done = std::rc::Rc::new(std::cell::Cell::new(None));
+            let d = done.clone();
+            glib::idle_add_local_once(move || d.set(Some(Instant::now())));
+            done
+        };
+        let settle = |f: &Fixture| {
+            wait_idle(&f.view, Duration::from_secs(120));
+            let done = laid_out();
+            while done.get().is_none() {
+                spin_for(Duration::from_millis(5));
+            }
+            spin_for(Duration::from_millis(300));
+        };
+        for round in 0..6 {
+            let as_gtk = [true, false, false, true][round % 4];
+            let f = Fixture::sized("", 1100, 800);
+            f.win.set_default_size(1100, 800);
+            f.win.present();
+            f.view.set_text(&s);
+            settle(&f);
+            let b = f.view.source_buffer();
+            f.imp().lmte_buffer().imp().tell_all.set(as_gtk);
+            b.place_cursor(&b.iter_at_offset(b.char_count() / 2));
+            f.view.scroll_to_mark(&b.get_insert(), 0.0, true, 0.0, 0.4);
+            settle(&f);
+            assert_eq!(replace_all(&b, "bold", "BOLD"), 5323);
+            settle(&f);
+            let paints: std::rc::Rc<std::cell::RefCell<Vec<Instant>>> = Default::default();
+            let clock = f.win.frame_clock().expect("frame clock");
+            let p = paints.clone();
+            clock.connect_after_paint(move |_| p.borrow_mut().push(Instant::now()));
+            for undo in [true, false] {
+                let caret = b.iter_at_mark(&b.get_insert()).offset();
+                f.view.scroll_mark_onscreen(&b.get_insert());
+                settle(&f);
+                let y = || {
+                    let r = f.view.iter_location(&b.iter_at_offset(caret));
+                    r.y() - f.view.visible_rect().y()
+                };
+                let y0 = y();
+                paints.borrow_mut().clear();
+                let (t, c) = (Instant::now(), super::cpu_time());
+                if undo {
+                    b.undo()
+                } else {
+                    b.redo()
+                }
+                let (c, call) = (super::cpu_time() - c, t.elapsed());
+                let done = laid_out();
+                let (mut worst, mut worst_cpu) = (Duration::ZERO, Duration::ZERO);
+                let (mut painted, mut moved) = (0, 0);
+                while done.get().is_none() || paints.borrow().is_empty() {
+                    let (i, ic) = (Instant::now(), super::cpu_time());
+                    glib::MainContext::default().iteration(true);
+                    worst = worst.max(i.elapsed());
+                    worst_cpu = worst_cpu.max(super::cpu_time() - ic);
+                    if paints.borrow().len() > painted {
+                        painted = paints.borrow().len();
+                        moved = moved.max((y() - y0).abs());
+                    }
+                }
+                println!(
+                    "{} {}: call cpu {c:.0?} wall {call:.0?}, first frame {:.0?}, then worst \
+                     dispatch {worst:.1?} (cpu {worst_cpu:.1?}), line moved {moved} px",
+                    if as_gtk { "as GTK " } else { "at once" },
+                    if undo { "undo" } else { "redo" },
+                    paints.borrow()[0] - t,
+                );
+            }
+        }
+    });
+}
+
+/// Undo and redo with the caret told once leave what GTK's own leave: text,
+/// caret, selection, history and modified state at every step, and the
+/// decoration, pads and scroll position when settled.
+#[test]
+fn undo_telling_the_caret_once_equals_gtks() {
+    use sourceview5::prelude::*;
+    const WORDS: &[&str] = &["bold", "code", "item", "a", "|", "**", "\n"];
+    const WITH: &[&str] = &["", "BOLD", "x\ny", "`", "wide words here"];
+    gtk::test_synced(|| {
+        let doc = super::sample_doc().repeat(4);
+        for seed in 0..4u64 {
+            let mut rng = Rng::new(0x07D0_0000 + seed);
+            let (f, g) = (Fixture::new(&doc), Fixture::new(&doc));
+            g.imp().lmte_buffer().imp().tell_all.set(true);
+            for v in [&f, &g] {
+                settle_pads(v);
+                v.view.source_buffer().set_modified(false);
+            }
+            for step in 0..60 {
+                let (op, x, y, spin) = (rng.below(9), rng.next(), rng.next(), rng.below(3));
+                for v in [&f, &g] {
+                    let b = v.view.source_buffer();
+                    let len = b.char_count() as u64 + 1;
+                    let at = |n: u64| b.iter_at_offset((n % len) as i32);
+                    match op {
+                        0 => b.select_range(&at(x), &at(x + y % 40)),
+                        1 => b.place_cursor(&at(x)),
+                        2 => {
+                            b.begin_user_action();
+                            b.delete_selection(true, true);
+                            b.insert_interactive_at_cursor(WITH[y as usize % WITH.len()], true);
+                            b.end_user_action();
+                        }
+                        3 => {
+                            let (w, with) = (x as usize % WORDS.len(), y as usize % WITH.len());
+                            replace_all(&b, WORDS[w], WITH[with]);
+                        }
+                        4 => {
+                            let adj = v.view.vadjustment().expect("vadjustment");
+                            let to = (x % 1000) as f64 / 1000.0;
+                            adj.set_value((adj.upper() - adj.page_size()) * to);
+                        }
+                        5 | 6 => b.undo(),
+                        _ => b.redo(),
+                    }
+                    match spin {
+                        0 => spin_now(),
+                        1 => v.wait_idle(),
+                        _ => {}
+                    }
+                }
+                let state = |v: &Fixture| {
+                    let b = v.view.source_buffer();
+                    let at = |m| b.iter_at_mark(&m).offset();
+                    let marks = (at(b.get_insert()), at(b.selection_bound()));
+                    let has = (b.can_undo(), b.can_redo(), b.is_modified());
+                    (v.text(), marks, b.cursor_position(), has)
+                };
+                assert_eq!(state(&f), state(&g), "seed {seed} step {step}");
+            }
+            for v in [&f, &g] {
+                settle_pads(v);
+                v.assert_model_matches("undo");
+            }
+            assert_eq!(f.decoration(), g.decoration(), "seed {seed}");
+            assert_eq!(pads(&f), pads(&g), "seed {seed}");
+            let place = |v: &Fixture| {
+                let adj = v.view.vadjustment().expect("vadjustment");
+                (adj.value(), adj.upper(), v.view.cursor_locations(None).0)
+            };
+            assert_eq!(place(&f), place(&g), "seed {seed}");
+        }
+    });
+}
+
+/// GTK's undo puts the caret back after every one of its edits, and the view
+/// lays out the caret's line each time: 5,323 replacements took seconds. The
+/// view hears of the caret once, when the undo is done.
+#[test]
+fn an_undo_moves_the_caret_once() {
+    use sourceview5::prelude::*;
+    gtk::test_synced(|| {
+        let text = "some **bold** and `bold` words\n\n".repeat(200);
+        let f = Fixture::new(&text);
+        f.place(40);
+        f.wait_idle();
+        let b = f.view.source_buffer();
+        assert_eq!(replace_all(&b, "bold", "BOLDER"), 400);
+        let heard = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+        let h = heard.clone();
+        b.connect_mark_set(move |b, i, m| {
+            if *m == b.get_insert() {
+                h.set((h.get().0 + 1, i.offset()));
+            }
+        });
+        for undo in [true, false, true] {
+            heard.set((0, -1));
+            if undo {
+                b.undo()
+            } else {
+                b.redo()
+            }
+            let (n, at) = heard.get();
+            assert_eq!(n, 1, "undo {undo}");
+            assert_eq!(at, b.iter_at_mark(&b.get_insert()).offset());
+        }
+        assert_eq!(f.text(), text);
+        // Nothing is kept back afterwards.
+        heard.set((0, -1));
+        f.place(3);
+        assert_eq!(heard.get(), (1, 3));
+        f.wait_idle();
+        f.assert_model_matches("after the undo");
+    });
+}
+
 /// Replace All in a document longer than the screen: the hiding tags the
 /// new text inherited are stripped on screen before the next frame (the
 /// fixup), the rest in tag slices, and a scroll strips what it brings on
@@ -1250,7 +1453,7 @@ fn replace_all_strips_hidden_text_on_screen_first() {
 }
 
 /// Pad tags by value and range, sorted.
-fn pads(f: &Fixture) -> Vec<(i32, CharRange)> {
+pub(super) fn pads(f: &Fixture) -> Vec<(i32, CharRange)> {
     let tags = f.imp().with_tags(|t| t.all());
     let b = f.buf();
     let mut out: Vec<(i32, CharRange)> = tags
@@ -1266,7 +1469,7 @@ fn pads(f: &Fixture) -> Vec<(i32, CharRange)> {
 }
 
 /// Idle, past the 300 ms width hold, and idle again.
-fn settle_pads(f: &Fixture) {
+pub(super) fn settle_pads(f: &Fixture) {
     f.wait_idle();
     spin_for(Duration::from_millis(450));
     f.wait_idle();

@@ -73,6 +73,12 @@ pub(crate) mod imp {
         /// Open conversion windows (Enter, paste, drop); conversion runs while > 0.
         pub convert: Cell<u32>,
         pub in_undo: Cell<bool>,
+        /// The caret or the selection moved during the undo or redo going on,
+        /// and nobody was told ([`LmteBuffer::history_step`]).
+        pub caret_held: Cell<bool>,
+        /// Tests: undo and redo as GTK does them.
+        #[cfg(test)]
+        pub tell_all: Cell<bool>,
         /// (start offset, inserted chars, inserted bytes) of the last insertion.
         pub last_insert: Cell<(i32, i32, usize)>,
         /// The text the last insertion actually inserted (after conversion).
@@ -85,6 +91,9 @@ pub(crate) mod imp {
                 eol: Cell::new("\n"),
                 convert: Cell::new(0),
                 in_undo: Cell::new(false),
+                caret_held: Cell::new(false),
+                #[cfg(test)]
+                tell_all: Cell::new(false),
                 last_insert: Cell::new((0, 0, 0)),
                 last_text: std::cell::RefCell::new(String::new()),
             }
@@ -98,7 +107,23 @@ pub(crate) mod imp {
         type ParentType = sourceview5::Buffer;
     }
 
-    impl ObjectImpl for LmteBuffer {}
+    impl ObjectImpl for LmteBuffer {
+        fn constructed(&self) {
+            self.parent_constructed();
+            // Connected before any view is: it hears of a caret move first.
+            self.obj().connect_mark_set(|b, _, mark| {
+                let imp = b.imp();
+                #[cfg(test)]
+                if imp.tell_all.get() {
+                    return;
+                }
+                if imp.in_undo.get() && (*mark == b.get_insert() || *mark == b.selection_bound()) {
+                    imp.caret_held.set(true);
+                    b.stop_signal_emission_by_name("mark-set");
+                }
+            });
+        }
+    }
 
     impl TextBufferImpl for LmteBuffer {
         fn insert_text(&self, iter: &mut gtk::TextIter, new_text: &str) {
@@ -118,15 +143,11 @@ pub(crate) mod imp {
         }
 
         fn undo(&self) {
-            self.in_undo.set(true);
-            self.parent_undo();
-            self.in_undo.set(false);
+            self.obj().history_step(|| self.parent_undo());
         }
 
         fn redo(&self) {
-            self.in_undo.set(true);
-            self.parent_redo();
-            self.in_undo.set(false);
+            self.obj().history_step(|| self.parent_redo());
         }
 
         fn paste_done(&self, clipboard: &gtk::gdk::Clipboard) {
@@ -146,6 +167,21 @@ glib::wrapper! {
 impl LmteBuffer {
     pub fn new() -> Self {
         glib::Object::builder().build()
+    }
+
+    /// Runs GTK's undo or redo, telling the views of the caret once, at its
+    /// end. GTK puts the selection back after every edit of the step, and each
+    /// time a view lays out the caret's line for the input method: undoing a
+    /// Replace All of 5,323 matches spent 4 s on that and 0.3 s on its edits.
+    fn history_step(&self, step: impl FnOnce()) {
+        let imp = self.imp();
+        imp.in_undo.set(true);
+        step();
+        imp.in_undo.set(false);
+        if imp.caret_held.replace(false) {
+            let at = |m: &gtk::TextMark| self.iter_at_mark(m);
+            self.select_range(&at(&self.get_insert()), &at(&self.selection_bound()));
+        }
     }
 
     pub fn set_eol(&self, eol: &'static str) {
