@@ -174,6 +174,33 @@ fn a_save_overtaken_by_typing_is_the_new_saved_text() {
     });
 }
 
+/// Undone to the old saved text, or back to the text being written, while a
+/// save is written: the flag is about the new text once it is in the file.
+#[test]
+fn a_save_overtaken_by_undo_corrects_the_flag() {
+    gtk::test_synced(|| {
+        let f = Fixture::new("old");
+        let b = f.view.source_buffer();
+        b.set_modified(false);
+        b.insert_interactive_at_cursor("x", true);
+        let written = f.text();
+        b.undo();
+        assert_eq!((f.text().as_str(), b.is_modified()), ("old", false));
+        f.view.note_saved_text(&written);
+        assert!(b.is_modified(), "the file holds {written:?}");
+        b.redo();
+        assert_eq!((f.text(), b.is_modified()), (written, false));
+
+        b.insert_interactive_at_cursor("\n", true);
+        let written = f.text();
+        b.insert_interactive_at_cursor("y", true);
+        b.undo();
+        assert_eq!((f.text(), b.is_modified()), (written.clone(), true));
+        f.view.note_saved_text(&written);
+        assert!(!b.is_modified(), "the file holds this text");
+    });
+}
+
 /// What the check costs (printed).
 #[test]
 #[ignore = "timing"]

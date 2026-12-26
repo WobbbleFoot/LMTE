@@ -270,12 +270,18 @@ impl LmteBuffer {
     }
 
     fn note_own_text(&self) {
-        self.note_saved_text(&self.all_text());
+        self.imp().saved.set(Some(Saved::of(&self.all_text())));
     }
 
-    /// `text` is what the file holds now.
+    /// `text` is what the file holds now. The buffer can have been undone to
+    /// the text saved before, or to this one, while it was written: the
+    /// modified flag is set to what is true now.
     pub fn note_saved_text(&self, text: &str) {
         self.imp().saved.set(Some(Saved::of(text)));
+        let modified = !self.holds_saved_text();
+        if self.is_modified() != modified {
+            self.set_modified(modified);
+        }
     }
 
     /// Replaces the text and forgets the history. The new text counts as
