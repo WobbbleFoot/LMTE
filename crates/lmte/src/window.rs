@@ -60,6 +60,8 @@ pub struct Window {
     /// Built the first time Settings is shown (it holds a font chooser and
     /// costs about 5 ms of start-up on the T480).
     settings_page: RefCell<Option<Rc<SettingsPage>>>,
+    /// Says that unsaved text cannot be kept; built when it first shows.
+    alert: RefCell<Option<(gtk::Box, gtk::Label)>>,
     /// Set once the window may close without asking (its tabs were handled).
     pub closing: Cell<bool>,
     /// Set while [`Window::activate_restored`] activates a restored tab
@@ -458,6 +460,7 @@ impl Window {
             status,
             find,
             settings_page: RefCell::new(None),
+            alert: RefCell::new(None),
             closing: Cell::new(false),
             defer_load: Cell::new(false),
             status_queued: Cell::new(None),
@@ -975,10 +978,15 @@ impl Window {
                 &format!("Cannot open “{}”", t.title()),
                 &why,
             );
+            // Its draft, if there is one, could not be read: it stays.
+            t.draft_written.set(false);
             shell().forget_tab(&t);
             w.remove_tab(&t);
             if w.tabs.borrow().is_empty() {
                 w.new_untitled_tab();
+            }
+            if let Some(t) = w.active_tab() {
+                t.focus_text();
             }
             shell().write_session();
         });
@@ -1053,7 +1061,9 @@ impl Window {
                 .await;
                 match choice {
                     0 => {
-                        if !files::save(&this, &tab).await {
+                        // Text typed while the file was written is not in
+                        // it: the tab stays.
+                        if !files::save(&this, &tab).await || tab.is_modified() {
                             return;
                         }
                     }
@@ -1075,6 +1085,34 @@ impl Window {
                 }
             }
         });
+    }
+
+    /// Shows `message` above the text of every tab, or hides it (`None`).
+    pub fn set_alert(&self, message: Option<&str>) {
+        let mut alert = self.alert.borrow_mut();
+        let Some(message) = message else {
+            if let Some((bar, _)) = alert.as_ref() {
+                bar.set_visible(false);
+            }
+            return;
+        };
+        let (bar, label) = alert.get_or_insert_with(|| {
+            let label = gtk::Label::builder()
+                .xalign(0.0)
+                .wrap(true)
+                .hexpand(true)
+                .build();
+            let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            bar.add_css_class("lmte-notice");
+            bar.set_accessible_role(gtk::AccessibleRole::Alert);
+            bar.append(&label);
+            if let Some(root) = self.win.child().and_downcast::<gtk::Box>() {
+                root.insert_child_after(&bar, Some(&self.menu_row));
+            }
+            (bar, label)
+        });
+        label.set_text(message);
+        bar.set_visible(true);
     }
 
     pub fn update_title(&self) {

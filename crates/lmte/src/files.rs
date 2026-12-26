@@ -299,6 +299,20 @@ fn refuse_unreadable(window: &Rc<Window>, tab: &Rc<Tab>) -> bool {
     true
 }
 
+/// A restored draft whose file could not be read then (a stick not mounted
+/// yet): before the first save, the file's encoding is looked up.
+async fn learn_file(tab: &Rc<Tab>) {
+    let Some(path) = tab.path().filter(|_| tab.file_unread.get()) else {
+        return;
+    };
+    let limits = Limits::default();
+    if let Ok(Ok(f)) = gio::spawn_blocking(move || lmte_file::load(&path, &limits)).await {
+        tab.encoding.set(f.encoding);
+        tab.replaces.set(f.read_only);
+        tab.file_unread.set(false);
+    }
+}
+
 /// Save. Returns true when the text is on disk.
 pub async fn save(window: &Rc<Window>, tab: &Rc<Tab>) -> bool {
     if !tab.is_editable() || refuse_unreadable(window, tab) {
@@ -307,6 +321,23 @@ pub async fn save(window: &Rc<Window>, tab: &Rc<Tab>) -> bool {
     let Some(path) = tab.path() else {
         return save_as(window, tab).await;
     };
+    learn_file(tab).await;
+    if tab.replaces.get().is_some() {
+        let choice = dialogs::choose(
+            window.win.upcast_ref(),
+            &format!("Replace “{}”?", display_name(&path)),
+            text::REPLACES_DETAIL,
+            &["Cancel", "Save As…", "Replace"],
+            0,
+            1,
+        )
+        .await;
+        match choice {
+            2 => {}
+            1 => return save_as(window, tab).await,
+            _ => return false,
+        }
+    }
     match plan(&path).await {
         Ok(SavePlan::Atomic) => write(window, tab, path, SaveMode::Atomic).await,
         Ok(SavePlan::NeedsInPlaceConfirm(reason)) => {
@@ -369,6 +400,7 @@ pub async fn save_as_file(window: &Rc<Window>, tab: &Rc<Tab>, file: &gio::File) 
         );
         return false;
     };
+    learn_file(tab).await;
     let path = text::save_as_path(&chosen);
     // The dialog confirmed replacing `chosen`, not the name with .md added.
     if path != chosen && std::fs::symlink_metadata(&path).is_ok() {
@@ -536,6 +568,8 @@ async fn write(window: &Rc<Window>, tab: &Rc<Tab>, path: PathBuf, mode: SaveMode
         return save_failed(window, tab, &path, &e).await;
     }
     tab.encoding.set(encoding);
+    tab.replaces.set(None);
+    tab.file_unread.set(false);
     if tab.path().as_deref() != Some(path.as_path()) {
         tab.set_path(Some(path));
     }

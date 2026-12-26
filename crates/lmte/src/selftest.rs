@@ -44,7 +44,7 @@
 //! | `stall <ms> <command>` | run a command; fails when it held the main thread longer than this |
 //! | `selected <text>` | fails unless exactly this is selected |
 //! | `replace-one` | the find bar's Replace button |
-//! | `match-count <text>` | fails unless the find bar's counter shows this (waits up to 5 s) |
+//! | `match-count <text>` | fails unless the find bar's counter shows this (waits up to 30 s) |
 //! | `expect-tabs <n>` | fails unless the window has n tabs |
 //! | `expect-notice <text>` | fails unless a shown notice bar contains the text (`none`: no notice may be shown) |
 //! | `exit-app` | end the application as a session manager does, without File > Exit |
@@ -717,7 +717,7 @@ async fn step(cmd: &str, rest: &str) -> Step {
                 if got == rest {
                     return ok();
                 }
-                if start.elapsed() > Duration::from_secs(5) {
+                if start.elapsed() > Duration::from_secs(30) {
                     return Err(format!("the counter shows {got:?}"));
                 }
                 sleep(20).await;

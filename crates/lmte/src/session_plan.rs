@@ -4,7 +4,7 @@
 //! turns it into the `lmte_session::Session` that is written to disk, and turns
 //! what `SessionStore::load` returned into the windows and tabs to recreate.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lmte_file::{Limits, LoadedFile};
 use lmte_session::{Session, SessionLoad, SessionTab, SessionWindow};
@@ -121,6 +121,29 @@ pub struct RestorePlan {
     pub cleanup: Cleanup,
 }
 
+/// Lists drafts the session file does not know about: its last write failed
+/// (a full disk) while the draft's succeeded. An Untitled tab's draft counts
+/// when it holds text, a file's when it is newer than the file (an older one
+/// was left over by a save).
+pub fn adopt_drafts(load: SessionLoad, drafts: &Path) -> SessionLoad {
+    let SessionLoad::Loaded(mut session) = load else {
+        return load;
+    };
+    let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    for tab in session.windows.iter_mut().flat_map(|w| &mut w.tabs) {
+        if tab.has_draft {
+            continue;
+        }
+        let draft = drafts.join(format!("{}.md", tab.id));
+        tab.has_draft = std::fs::symlink_metadata(&draft).is_ok_and(|m| m.is_file() && m.len() > 0)
+            && tab
+                .path
+                .as_deref()
+                .is_none_or(|file| written(&draft) > written(file));
+    }
+    SessionLoad::Loaded(session)
+}
+
 pub fn plan_restore(load: SessionLoad) -> RestorePlan {
     match load {
         SessionLoad::Empty => RestorePlan {
@@ -205,7 +228,8 @@ pub enum Pick {
 
 /// The draft when one is expected and readable, otherwise the file. A
 /// missing draft (a crash between the session write and the first draft)
-/// falls back to the file; a draft the session does not expect is ignored.
+/// falls back to the file (so does one that cannot be read, which the tab
+/// then says); a draft the session does not expect is ignored.
 pub fn pick_file_text(draft_expected: bool, file_ok: bool, draft_ok: bool) -> Pick {
     if draft_expected && draft_ok {
         Pick::Draft
@@ -223,8 +247,8 @@ pub fn pick_file_text(draft_expected: bool, file_ok: bool, draft_ok: bool) -> Pi
 pub enum Restored {
     /// The file, unmodified.
     File(LoadedFile),
-    /// The draft over the file; the file, when readable, supplies encoding,
-    /// line endings and read-only state (its text is not kept).
+    /// The draft over the file; the file, when readable, supplies encoding
+    /// and line endings (its text is not kept).
     FileDraft {
         text: String,
         file: Option<LoadedFile>,
@@ -388,6 +412,53 @@ mod tests {
             SessionLoad::Loaded(back) => assert_eq!(back, session),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// The session write that should have listed a draft failed: the draft
+    /// is found all the same, unless a later save made it stale.
+    #[test]
+    fn drafts_the_session_does_not_know_are_adopted() {
+        let tmp = crate::testutil::TempDir::new("adopt");
+        let store = lmte_session::SessionStore::open(&tmp.path().join("state")).unwrap();
+        let drafts = tmp.path().join("state/drafts");
+        let (old, new) = (tmp.path().join("old.md"), tmp.path().join("new.md"));
+        let at = |p: &Path, secs| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        for (p, secs) in [(&old, 1000), (&new, 3000)] {
+            std::fs::write(p, "file").unwrap();
+            at(p, secs);
+        }
+        for id in ["u", "o", "n"] {
+            store.write_draft(id, "draft").unwrap();
+            at(&drafts.join(format!("{id}.md")), 2000);
+        }
+        store.write_draft("e", "").unwrap();
+        let entry = |id: &str, path: Option<&Path>| SessionTab {
+            id: id.into(),
+            path: path.map(Path::to_path_buf),
+            has_draft: false,
+            caret: 0,
+        };
+        let session = Session {
+            windows: vec![SessionWindow {
+                tabs: vec![
+                    entry("u", None),
+                    entry("o", Some(&old)),
+                    entry("n", Some(&new)),
+                    entry("e", None),
+                    entry("none", None),
+                ],
+                ..SessionWindow::default()
+            }],
+        };
+        let SessionLoad::Loaded(got) = adopt_drafts(SessionLoad::Loaded(session), &drafts) else {
+            panic!("still loaded");
+        };
+        let has: Vec<bool> = got.windows[0].tabs.iter().map(|t| t.has_draft).collect();
+        assert_eq!(has, [true, true, false, false, false]);
     }
 
     #[test]
