@@ -380,6 +380,12 @@ pub fn in_place_detail(reason: lmte_file::InPlaceReason) -> &'static str {
         lmte_file::InPlaceReason::OwnedByOtherUser => {
             "This file belongs to another user. A safe save would change its owner, so LMTE can only overwrite it in place. If saving is interrupted, the file can be left incomplete."
         }
+        lmte_file::InPlaceReason::GroupNotKept => {
+            "LMTE cannot give a new file this file's group. A safe save would change who can open it, so LMTE can only overwrite it in place. If saving is interrupted, the file can be left incomplete."
+        }
+        lmte_file::InPlaceReason::AccessListNotKept => {
+            "This file or its folder has an access control list (ACL). A safe save would change who can open the file, so LMTE can only overwrite it in place. If saving is interrupted, the file can be left incomplete."
+        }
     }
 }
 

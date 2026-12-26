@@ -395,6 +395,8 @@ fn existing(writable: bool, nlinks: u64, uid: u32, can_chown: bool) -> Option<Fi
         nlinks,
         uid,
         can_chown,
+        can_chgrp: true,
+        same_acl: true,
     })
 }
 
@@ -403,6 +405,10 @@ fn decision_covers_every_reason_in_order() {
     use InPlaceReason::*;
     use SavePlan::*;
     let ask = NeedsInPlaceConfirm;
+    let no_group = |f| FileFacts {
+        can_chgrp: false,
+        ..f
+    };
     for (f, expected) in [
         (facts(existing(true, 1, 1000, false), true), Atomic),
         // Another user's file: the copy would change its owner.
@@ -429,10 +435,160 @@ fn decision_covers_every_reason_in_order() {
             facts(existing(true, 1, 0, false), false),
             ask(DirectoryNotWritable),
         ),
+        // A group or access list the copy would lose; the owner comes first.
+        (
+            facts(existing(true, 1, 1000, true).map(no_group), true),
+            ask(GroupNotKept),
+        ),
+        (
+            facts(existing(true, 1, 1001, false).map(no_group), true),
+            ask(OwnedByOtherUser),
+        ),
+        (
+            facts(
+                existing(true, 1, 1000, true).map(|f| FileFacts {
+                    same_acl: false,
+                    ..f
+                }),
+                true,
+            ),
+            ask(AccessListNotKept),
+        ),
         // New files.
         (facts(None, true), Atomic),
         (facts(None, false), ReadOnly),
     ] {
         assert_eq!(decide_save(&f), expected, "{f:?}");
     }
+}
+
+/// The first of our groups that is not the one new files get, or `None`.
+fn other_group(of: &Path) -> Option<u32> {
+    let ours = fs::metadata(of).unwrap().gid();
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|l| l.strip_prefix("Groups:"))?;
+    line.split_whitespace()
+        .filter_map(|g| g.parse().ok())
+        .find(|&g| g != ours && std::os::unix::fs::chown(of, None, Some(g)).is_ok())
+}
+
+#[test]
+fn atomic_save_keeps_a_group_we_belong_to() {
+    let dir = TempDir::new("group");
+    let f = dir.file("team.md", b"old");
+    let Some(gid) = other_group(&f) else {
+        eprintln!("skipped: this user has no second group");
+        return;
+    };
+    chmod(&f, 0o660);
+    assert_eq!(plan_save(&f).unwrap(), SavePlan::Atomic);
+    save(&f, b"new", SaveMode::Atomic).unwrap();
+    assert_eq!(fs::metadata(&f).unwrap().gid(), gid);
+    assert_eq!(mode(&f), 0o660);
+}
+
+/// Runs the test `name` of this binary again inside a user namespace that maps
+/// only our own ids, as a Flatpak sandbox does, with `path` in `LMTE_TEST_FILE`.
+/// `None` when the system does not allow that.
+fn in_user_namespace(name: &str, path: &Path) -> Option<std::process::Output> {
+    let unshare = |args: &[&std::ffi::OsStr]| {
+        std::process::Command::new("unshare")
+            .args(["--user", "--map-current-user", "--"])
+            .args(args)
+            .env("LMTE_TEST_FILE", path)
+            .output()
+            .ok()
+    };
+    if !unshare(&["true".as_ref()])?.status.success() {
+        return None;
+    }
+    let exe = std::env::current_exe().unwrap();
+    unshare(&[
+        exe.as_os_str(),
+        "--exact".as_ref(),
+        name.as_ref(),
+        "--nocapture".as_ref(),
+    ])
+}
+
+/// A sandbox cannot give the new file a group it has no id for: saving by
+/// replacement would hand the group's rights to our own group.
+#[test]
+fn a_group_that_cannot_be_kept_asks_and_never_widens_access() {
+    if let Some(f) = std::env::var_os("LMTE_TEST_FILE") {
+        let f = Path::new(&f);
+        assert!(matches!(
+            plan_save(f).unwrap(),
+            SavePlan::NeedsInPlaceConfirm(InPlaceReason::GroupNotKept)
+        ));
+        // Replaced all the same (the group changed after the plan).
+        save(f, b"new", SaveMode::Atomic).unwrap();
+        return;
+    }
+    let dir = TempDir::new("group-ns");
+    let f = dir.file("team.md", b"old");
+    if other_group(&f).is_none() {
+        eprintln!("skipped: this user has no second group");
+        return;
+    }
+    chmod(&f, 0o664);
+    let name = "a_group_that_cannot_be_kept_asks_and_never_widens_access";
+    let Some(out) = in_user_namespace(name, &f) else {
+        eprintln!("skipped: no user namespaces here");
+        return;
+    };
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read(&f).unwrap(), b"new");
+    assert_eq!(mode(&f), 0o644, "our own group may do no more than others");
+}
+
+fn setfacl(args: &[&str], path: &Path) -> bool {
+    std::process::Command::new("setfacl")
+        .args(args)
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// With an ACL the group bits of the mode are the ACL's mask; a new file with
+/// that mode and no ACL would open the file to its whole group.
+#[test]
+fn a_file_with_an_acl_asks_and_keeps_it_in_place() {
+    let dir = TempDir::new("acl");
+    let f = dir.file("shared.md", b"old");
+    chmod(&f, 0o600);
+    if !setfacl(&["-m", "u:65533:rw"], &f) {
+        eprintln!("skipped: no setfacl or no ACLs here");
+        return;
+    }
+    assert_eq!(mode(&f), 0o660);
+    assert!(matches!(
+        plan_save(&f).unwrap(),
+        SavePlan::NeedsInPlaceConfirm(InPlaceReason::AccessListNotKept)
+    ));
+    assert_eq!(entries(dir.path()), ["shared.md"]);
+    // Replaced all the same: the mask does not become the group's rights.
+    let g = dir.file("raced.md", b"old");
+    chmod(&g, 0o600);
+    assert!(setfacl(&["-m", "u:65533:rw"], &g));
+    save(&g, b"new", SaveMode::Atomic).unwrap();
+    assert_eq!(mode(&g), 0o600);
+    save(&f, b"new", SaveMode::InPlace).unwrap();
+    assert!(matches!(
+        plan_save(&f).unwrap(),
+        SavePlan::NeedsInPlaceConfirm(InPlaceReason::AccessListNotKept)
+    ));
+    // An ACL that new files inherit from the folder comes back by itself.
+    let sub = dir.dir("team");
+    assert!(setfacl(&["-d", "-m", "u:65533:rw"], &sub));
+    let inherited = sub.join("a.md");
+    fs::write(&inherited, b"old").unwrap();
+    assert_eq!(plan_save(&inherited).unwrap(), SavePlan::Atomic);
+    // A file that came from elsewhere without it would gain it.
+    let moved = sub.join("moved.md");
+    fs::rename(dir.file("plain.md", b"old"), &moved).unwrap();
+    assert!(matches!(
+        plan_save(&moved).unwrap(),
+        SavePlan::NeedsInPlaceConfirm(InPlaceReason::AccessListNotKept)
+    ));
 }

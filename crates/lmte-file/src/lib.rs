@@ -745,6 +745,12 @@ pub enum InPlaceReason {
     HardLinked,
     DirectoryNotWritable,
     OwnedByOtherUser,
+    /// A new file cannot be given the file's group: we are not in it, or it has
+    /// no id in this sandbox.
+    GroupNotKept,
+    /// The file has a POSIX access control list a new file would not get, or
+    /// the folder would give a new file one that this file does not have.
+    AccessListNotKept,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -785,11 +791,16 @@ pub struct FileFacts {
     /// A file we create in its directory could be given that owner (true
     /// for root), so a replacement keeps the owner.
     pub can_chown: bool,
+    /// A file we create in its directory could be given its group.
+    pub can_chgrp: bool,
+    /// A file we create in its directory and give its mode would have the
+    /// same access control list (usually none).
+    pub same_acl: bool,
 }
 
 /// The save decision over recorded facts. In order: a target that is not
 /// writable is `ReadOnly`; more than one hard link, an unwritable directory,
-/// or an owner the replacement could not keep each need an in-place
+/// or an owner, group or access list the replacement could not keep each need an in-place
 /// confirmation; everything else is `Atomic`. A new file is `Atomic` when its
 /// directory is writable and `ReadOnly` when it is not.
 pub fn decide_save(facts: &SaveFacts) -> SavePlan {
@@ -808,6 +819,10 @@ pub fn decide_save(facts: &SaveFacts) -> SavePlan {
         SavePlan::NeedsInPlaceConfirm(InPlaceReason::DirectoryNotWritable)
     } else if file.uid != facts.our_uid && !file.can_chown {
         SavePlan::NeedsInPlaceConfirm(InPlaceReason::OwnedByOtherUser)
+    } else if !file.can_chgrp {
+        SavePlan::NeedsInPlaceConfirm(InPlaceReason::GroupNotKept)
+    } else if !file.same_acl {
+        SavePlan::NeedsInPlaceConfirm(InPlaceReason::AccessListNotKept)
     } else {
         SavePlan::Atomic
     }
@@ -833,7 +848,10 @@ fn save_facts(path: &Path) -> io::Result<SaveFacts> {
         Some(_) => return Err(not_regular()),
         None => None,
     };
-    let probe = probe_dir(target.dir_path(), existing.map(|m| m.uid()))?;
+    let probe = probe_dir(
+        target.dir_path(),
+        existing.map(|m| (m, target.path.as_path())),
+    )?;
     let our_uid = match probe {
         Some(p) => p.uid,
         None => process_uid()?,
@@ -845,6 +863,8 @@ fn save_facts(path: &Path) -> io::Result<SaveFacts> {
             nlinks: meta.nlink(),
             uid: meta.uid(),
             can_chown: probe.is_some_and(|p| p.can_chown),
+            can_chgrp: probe.is_some_and(|p| p.can_chgrp),
+            same_acl: probe.is_some_and(|p| p.same_acl),
         }),
     };
     Ok(SaveFacts {
@@ -898,25 +918,56 @@ fn changed() -> io::Error {
 struct Probe {
     uid: u32,
     can_chown: bool,
+    can_chgrp: bool,
+    same_acl: bool,
 }
 
 /// Creates and removes a file in `dir` to learn whether files can be created
-/// there, which owner they get, and whether one can be given `owner`.
-/// `Ok(None)`: the directory is not writable.
-fn probe_dir(dir: &Path, owner: Option<u32>) -> io::Result<Option<Probe>> {
+/// there, which owner they get, and whether one can be given the owner, group
+/// and access list of the file `like`. `Ok(None)`: the directory is not
+/// writable.
+fn probe_dir(dir: &Path, like: Option<(&fs::Metadata, &Path)>) -> io::Result<Option<Probe>> {
+    use std::os::unix::fs::fchown;
     let probe = match TempFile::create(dir, 0o600) {
         Ok(t) => t,
         Err(e) if denies_write(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let uid = probe.file.metadata()?.uid();
-    let can_chown = match owner {
-        Some(owner) if owner != uid => {
-            std::os::unix::fs::fchown(&probe.file, Some(owner), None).is_ok()
-        }
-        _ => true,
+    let new = probe.file.metadata()?;
+    let mut found = Probe {
+        uid: new.uid(),
+        can_chown: true,
+        can_chgrp: true,
+        same_acl: true,
     };
-    Ok(Some(Probe { uid, can_chown }))
+    if let Some((meta, path)) = like {
+        found.can_chgrp =
+            meta.gid() == new.gid() || fchown(&probe.file, None, Some(meta.gid())).is_ok();
+        // The group bits of the mode are part of the access list (its mask).
+        let mode = fs::Permissions::from_mode(meta.mode() & 0o777);
+        let _ = probe.file.set_permissions(mode);
+        found.same_acl = access_acl(path) == access_acl(&probe.path);
+        found.can_chown =
+            meta.uid() == new.uid() || fchown(&probe.file, Some(meta.uid()), None).is_ok();
+    }
+    Ok(Some(found))
+}
+
+/// The POSIX access control list of the file at `path`, in GIO's spelling, or
+/// `None` when it has only a mode.
+fn access_acl(path: &Path) -> Option<String> {
+    use gio::prelude::*;
+    const ACL: &str = "xattr-sys::system.posix_acl_access";
+    // The local VFS: never a gvfs daemon.
+    let info = gio::Vfs::local()
+        .file_for_path(path)
+        .query_info(
+            ACL,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+    info.attribute_as_string(ACL).map(Into::into)
 }
 
 /// The id (`"uid"` or `"gid"`) shown for owners that are not mapped into this
@@ -1201,7 +1252,8 @@ pub enum SaveMode {
 /// Writes `bytes` to `path`. Atomic: symlinks resolved as [`plan_save`]
 /// resolves them, temp file created exclusively (0600) in the target's
 /// directory, write, fsync, original mode, owner and group restored (owner
-/// failure ignored), rename, directory fsync. New files get 0666 minus the
+/// failure ignored; a group or access list that cannot be kept leaves the new
+/// file's group with no more rights than everyone has), rename, directory fsync. New files get 0666 minus the
 /// umask. InPlace: truncate + write + fsync of the resolved file.
 ///
 /// Both refuse a link another user made in a shared sticky folder
@@ -1295,10 +1347,18 @@ fn atomic_write(
 ) -> io::Result<()> {
     let mut tmp = TempFile::create(dir, 0o600)?;
     tmp.file.write_all(bytes)?;
+    let mut mode = mode;
     if let Some((uid, gid)) = owner {
         // Failure is expected for another user's file; keep the group if we can.
         if std::os::unix::fs::fchown(&tmp.file, Some(uid), Some(gid)).is_err() {
             let _ = std::os::unix::fs::fchown(&tmp.file, None, Some(gid));
+        }
+        // [`plan_save`] asks before it comes to this. The group bits were meant
+        // for another group, or were the mask of an access list.
+        if tmp.file.metadata()?.gid() != gid
+            || (access_acl(target).is_some() && access_acl(&tmp.path).is_none())
+        {
+            mode = other_bits_for_group(mode);
         }
     }
     // After the owner change, which clears set-id bits. See `save` for why a
@@ -1312,6 +1372,11 @@ fn atomic_write(
     // The temp path now names the target: never remove it.
     tmp.keep = true;
     sync_dir(dir)
+}
+
+/// `mode` with the group allowed no more than everyone else, and no set-gid bit.
+fn other_bits_for_group(mode: u32) -> u32 {
+    mode & !0o2070 | (mode & 0o007) << 3 & mode & 0o070
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

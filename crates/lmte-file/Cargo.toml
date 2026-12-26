@@ -10,4 +10,5 @@ publish = false
 workspace = true
 
 [dependencies]
+gio.workspace = true
 glib.workspace = true
