@@ -259,9 +259,30 @@ Settings are stored in `~/.config/lmte/settings.ini`; open tabs and unsaved draf
 ## Development
 
 ```sh
-ci/run-local.sh        # cargo fmt --check, clippy -D warnings, tests, .desktop/AppStream/SVG checks
-cargo test --offline --workspace -- --test-threads=1
+ci/headless-run.sh     # before calling work done: ci/run-local.sh (fmt, clippy, all tests, data files) in a
+                       # private headless display
 ```
+
+| To | Run |
+| --- | --- |
+| see whether a change compiles | `cargo check --workspace --all-targets` |
+| run one test | `cargo test -p lmte-model --lib NAME` (name the crate) |
+| run the `lmte-view` tests | `ci/headless-run.sh ci/test-view.sh [NAME]` (several at a time; `cargo test` runs them one by one) |
+| try the app | `cargo run -- file.md` |
+| start in a new git worktree | `ci/seed-target.sh`, then build as usual |
+| time the builds | `ci/build-bench.py OUTDIR [CASE...]` |
+
+To keep builds fast:
+
+- Give each worktree its own `target/`. Never point two worktrees at one `CARGO_TARGET_DIR` and never copy a whole
+  `target/`: cargo goes by file times and can run the other worktree's code. `ci/seed-target.sh` copies only the
+  dependencies (`ci/seed-target-test.sh` checks this).
+- Use the same `RUSTFLAGS` and features everywhere; a different set compiles every dependency again. In an editor, let
+  rust-analyzer use its own folder (`"rust-analyzer.cargo.targetDir": true`).
+- When several builds run at once, `CARGO_BUILD_JOBS=4` keeps the machine usable.
+- Build with `--release` only to measure or to ship.
+- Dev builds keep file and line numbers but no variables for a debugger: `CARGO_PROFILE_DEV_DEBUG=full` adds them for
+  LMTE's crates.
 
 The GTK tests (`lmte-view`, parts of `lmte`) need a display; they never show a window. The workspace is split into
 small crates: `lmte-model` (spans and the applied-tag model), `lmte-md` (Markdown to spans), `lmte-links` (link
