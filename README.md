@@ -174,7 +174,6 @@ flatpak run io.github.wobbblefoot.LMTE notes.md
 The Flatpak may read and write your files and `/tmp` (`--filesystem=host`), because relative links and reopened
 tabs need the real folder of a document. It has no network permission. What differs from a normal install:
 
-- "System" in Settings gives the light theme, also on a dark desktop. Choose Dark there.
 - The window buttons follow the desktop's button layout, so GNOME's default shows only Close.
 - Files the sandbox cannot see at their real path, such as those in `/var/tmp`, open and save, but their relative
   links do not work and their tabs are not reopened after you log out.

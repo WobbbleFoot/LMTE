@@ -31,6 +31,7 @@
 //! | `scroll <pos>` | scroll pos to the top of the view |
 //! | `toggle-view`, `zoom-in`, `zoom-out`, `zoom-reset` | status-bar toggle, View > Zoom |
 //! | `theme light\|dark\|system` | the Settings page theme dropdown |
+//! | `expect-theme light\|dark` | fails unless LMTE's effective theme is this (waits up to 5 s) |
 //! | `settings show\|hide` | the Settings button |
 //! | `action <name> [int\|string]` | activate `win.*` / `app.*` |
 //! | `save`, `save-as <path>`, `new-tab`, `tab <index>`, `close-tab` | File menu / tab strip |
@@ -536,6 +537,16 @@ async fn step(cmd: &str, rest: &str) -> Step {
                 other => return Err(format!("unknown theme {other:?}")),
             };
             window()?.automation_select_theme(theme);
+            ok()
+        }
+        "expect-theme" => {
+            let start = Instant::now();
+            while shell().is_dark() != (rest == "dark") {
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err(format!("dark={}", shell().is_dark()));
+                }
+                sleep(20).await;
+            }
             ok()
         }
         "settings" => {

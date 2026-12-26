@@ -175,6 +175,9 @@ pub struct Shell {
     css: gtk::CssProvider,
     dark: Cell<bool>,
     system_interface: Option<gio::Settings>,
+    /// Inside Flatpak: the desktop's colour scheme, instead of
+    /// `system_interface`.
+    sandbox_scheme: Option<theme::SandboxScheme>,
     shutdown: RefCell<Option<Rc<shutdown::Guard>>>,
 }
 
@@ -211,6 +214,9 @@ impl Shell {
             css,
             dark: Cell::new(false),
             system_interface: theme::system_interface_settings(),
+            sandbox_scheme: gtk::Settings::default()
+                .filter(|_| opener::sandboxed())
+                .map(|s| theme::SandboxScheme::watch(&s, || shell().refresh_theme())),
             shutdown: RefCell::new(None),
         });
         SHELL.with(|s| *s.borrow_mut() = Some(this.clone()));
@@ -391,11 +397,18 @@ impl Shell {
         }
     }
 
+    /// Self-test: the effective theme.
+    #[cfg(debug_assertions)]
+    pub fn is_dark(&self) -> bool {
+        self.dark.get()
+    }
+
     fn refresh_theme(&self) {
-        let dark = theme::is_dark(
-            self.settings.borrow().theme,
-            theme::system_prefers_dark(self.system_interface.as_ref()),
-        );
+        let system_dark = match &self.sandbox_scheme {
+            Some(s) => s.is_dark(),
+            None => theme::system_prefers_dark(self.system_interface.as_ref()),
+        };
+        let dark = theme::is_dark(self.settings.borrow().theme, system_dark);
         self.dark.set(dark);
         theme::apply(&self.css, dark);
         for w in self.windows() {
