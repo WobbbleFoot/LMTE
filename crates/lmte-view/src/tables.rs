@@ -103,6 +103,16 @@ fn effect_px(anchor: usize, units: i32, line_start: usize) -> f64 {
     units_to_px(units) / f64::from(factor(anchor, line_start))
 }
 
+/// The first pipe of a row at or after `at` (they are in order).
+fn pipe_from(row: &lmte_model::TableRowSpan, at: usize) -> Option<usize> {
+    let i = row.pipes.partition_point(|&p| p < at);
+    row.pipes.get(i).copied()
+}
+
+fn has_pipe(row: &lmte_model::TableRowSpan, at: usize) -> bool {
+    row.pipes.binary_search(&at).is_ok()
+}
+
 /// For each cell of a row: (closing pipe offset, anchor offset) or `None` when
 /// the cell has no closing pipe.
 fn row_anchors(row: &lmte_model::TableRowSpan) -> Vec<Option<(usize, usize)>> {
@@ -113,10 +123,10 @@ fn row_anchors(row: &lmte_model::TableRowSpan) -> Vec<Option<(usize, usize)>> {
         .copied()
         .filter(|&p| row.cells.first().is_none_or(|c| p < c.start));
     for cell in &row.cells {
-        let close = row.pipes.iter().copied().find(|&p| p >= cell.end);
+        let close = pipe_from(row, cell.end);
         match close {
             Some(p) => {
-                let space_before = p > cell.end && p > 0 && !row.pipes.contains(&(p - 1));
+                let space_before = p > cell.end && p > 0 && !has_pipe(row, p - 1);
                 let anchor = if space_before {
                     p - 1
                 } else if let Some(pp) = prev_pipe {
@@ -142,13 +152,9 @@ fn lead_anchor(row: &lmte_model::TableRowSpan, i: usize) -> Option<usize> {
     if cell.is_empty() {
         return None;
     }
-    let open = row
-        .pipes
-        .iter()
-        .copied()
-        .filter(|&p| p < cell.start)
-        .max()?;
-    (open + 1 < cell.start && !row.pipes.contains(&(open + 1))).then_some(open + 1)
+    let before = row.pipes.partition_point(|&p| p < cell.start);
+    let open = row.pipes[..before].last().copied()?;
+    (open + 1 < cell.start && !has_pipe(row, open + 1)).then_some(open + 1)
 }
 
 /// How a cell's pad `p` (px) is split between the space before its text and
@@ -732,17 +738,18 @@ impl MarkdownView {
         true
     }
 
-    /// Applies `want` (sorted (offset, units)) in place of `have`, updating the
-    /// pool counts. Returns false when the pool had no room for a value.
+    /// Applies `want` in place of `have` (both sorted (offset, units)), updating
+    /// the pool counts. Returns false when the pool had no room for a value.
     fn set_anchors(&self, have: &[(usize, i32)], want: &[(usize, i32)]) -> bool {
         let b = self.buffer();
         let len = b.char_count().max(0) as usize;
+        debug_assert!(have.is_sorted() && want.is_sorted());
         let mut ok = true;
         let mut tags = self.tags.borrow_mut();
         let tags = tags.as_mut().expect("tags");
         self.applying.set(true);
         for &(off, units) in have {
-            if want.contains(&(off, units)) || off >= len {
+            if want.binary_search(&(off, units)).is_ok() || off >= len {
                 if off >= len {
                     tags.pad_count_add(units, -1);
                 }
@@ -758,7 +765,7 @@ impl MarkdownView {
             tags.pad_count_add(units, -1);
         }
         for &(off, units) in want {
-            if have.contains(&(off, units)) || off >= len {
+            if have.binary_search(&(off, units)).is_ok() || off >= len {
                 continue;
             }
             match tags.pad_tag(units) {
@@ -778,6 +785,7 @@ impl MarkdownView {
         ok
     }
 
+    /// The natural closing-pipe positions, with the pads `anchors` (sorted) on.
     fn measure(&self, table: &TableSpan, anchors: &[(usize, i32)]) -> Vec<Naturals> {
         let obj = self.obj();
         let b = self.buffer();
@@ -793,17 +801,19 @@ impl MarkdownView {
                 rows.push(nat);
                 continue;
             }
+            // The row's pads up to the pipe looked at (pipes are in order).
+            let first = anchors.partition_point(|(o, _)| *o < row.line.start);
+            let mut pads = anchors[first..].iter().peekable();
+            let mut before = 0.0;
             for slot in row_anchors(row) {
                 let Some((pipe, _)) = slot else {
                     nat.push(None);
                     continue;
                 };
                 let (rect, _) = obj.cursor_locations(Some(&b.iter_at_offset(pipe as i32)));
-                let before: f64 = anchors
-                    .iter()
-                    .filter(|(o, _)| *o >= row.line.start && *o < pipe)
-                    .map(|(o, u)| effect_px(*o, *u, row.line.start))
-                    .sum();
+                while let Some((o, u)) = pads.next_if(|(o, _)| *o < pipe) {
+                    before += effect_px(*o, *u, row.line.start);
+                }
                 nat.push(Some(f64::from(rect.x()) - before));
             }
             rows.push(nat);
@@ -832,7 +842,7 @@ impl MarkdownView {
             self.update_overlays();
         }
         let scale = self.device_scale();
-        let naturals = self.measure(table, &old_anchors);
+        let naturals = crate::prof::time("pad: measure", || self.measure(table, &old_anchors));
         let targets = column_targets(&naturals);
         let obj = self.obj();
         let col_right = f64::from(obj.width() - obj.right_margin());
@@ -849,15 +859,16 @@ impl MarkdownView {
             return;
         }
         let mut want = self.anchors_for(table, &naturals, &targets, scale);
-        if !self.set_anchors(&old_anchors, &want) {
+        if !crate::prof::time("pad: apply", || self.set_anchors(&old_anchors, &want)) {
             let fallback: Vec<(usize, i32)> = want.clone();
             self.set_anchors(&fallback, &[]);
             self.store_table(table, hash, TableMode::Unaligned, Vec::new());
             return;
         }
         // Correct what rounding or Pango's spacing distribution left over.
-        let measured = self.measure(table, &[]);
+        let measured = crate::prof::time("pad: measure again", || self.measure(table, &[]));
         let mut fixed = want.clone();
+        let mut new = Vec::new();
         let mut changed = false;
         for (r, row) in table.rows.iter().enumerate() {
             let slots = row_anchors(row);
@@ -877,14 +888,10 @@ impl MarkdownView {
                 if err.abs() < 1.0 / scale.max(1.0) {
                     continue;
                 }
-                let cur = fixed
-                    .iter()
-                    .position(|(o, _)| o == anchor)
-                    .map(|p| fixed.remove(p).1)
-                    .unwrap_or(0);
-                let units = (cur + px_to_units(err) * factor(*anchor, row.line.start)).max(0);
-                if units > 0 {
-                    fixed.push((*anchor, units));
+                let more = px_to_units(err) * factor(*anchor, row.line.start);
+                match want.binary_search_by_key(anchor, |(o, _)| *o) {
+                    Ok(p) => fixed[p].1 += more,
+                    Err(_) => new.push((*anchor, more)),
                 }
                 changed = true;
                 // Later columns of the row move with this one: re-measure next time.
@@ -892,6 +899,8 @@ impl MarkdownView {
             }
         }
         if changed {
+            fixed.append(&mut new);
+            fixed.retain(|(_, u)| *u > 0);
             fixed.sort_unstable();
             if !self.set_anchors(&want, &fixed) {
                 self.set_anchors(&fixed, &[]);
@@ -928,14 +937,19 @@ impl MarkdownView {
                         continue;
                     };
                     let u = px_to_units(px) * factor(anchor, row.line.start);
-                    match want.iter_mut().find(|(o, _)| *o == anchor) {
-                        Some(e) => e.1 += u,
-                        None => want.push((anchor, u)),
-                    }
+                    want.push((anchor, u));
                 }
             }
         }
+        // Two cells can share an anchor: it gets both pads.
         want.sort_unstable();
+        want.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.1 += b.1;
+            }
+            same
+        });
         want
     }
 
