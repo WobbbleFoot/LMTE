@@ -958,9 +958,9 @@ fn probe_dir(dir: &Path, like: Option<(&fs::Metadata, &Path)>) -> io::Result<Opt
 fn access_acl(path: &Path) -> Option<String> {
     use gio::prelude::*;
     const ACL: &str = "xattr-sys::system.posix_acl_access";
-    // The local VFS: never a gvfs daemon.
-    let info = gio::Vfs::local()
-        .file_for_path(path)
+    // Not `Vfs::local()`: gvfs drops a reference to that object it does not own
+    // when its daemon is missing, and the next use of it crashes.
+    let info = gio::File::for_path(path)
         .query_info(
             ACL,
             gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
