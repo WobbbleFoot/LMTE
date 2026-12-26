@@ -23,6 +23,7 @@ mod overlays;
 mod rendering;
 mod reparse;
 mod review;
+mod saved;
 
 /// A fresh folder under the system temp folder, removed with everything in
 /// it when dropped, also when the test panics (the folders of failed runs

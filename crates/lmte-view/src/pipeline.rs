@@ -565,9 +565,7 @@ impl MarkdownView {
         self.parse_due.set(None);
         let b = self.lmte_buffer();
         self.suspend.set(true);
-        b.begin_irreversible_action();
-        b.set_text(text);
-        b.end_irreversible_action();
+        b.replace_all_text(text);
         b.place_cursor(&b.start_iter());
         self.suspend.set(false);
         self.eng.borrow_mut().reset();

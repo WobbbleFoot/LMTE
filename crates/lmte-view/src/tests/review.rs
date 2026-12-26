@@ -248,7 +248,7 @@ fn limit_matches(s: &str, needle: &str, other: &str, keep: usize) -> String {
     out
 }
 
-fn replace_all(b: &sourceview5::Buffer, needle: &str, with: &str) -> u32 {
+pub(super) fn replace_all(b: &sourceview5::Buffer, needle: &str, with: &str) -> u32 {
     use sourceview5::prelude::*;
     let settings = sourceview5::SearchSettings::new();
     settings.set_search_text(Some(needle));

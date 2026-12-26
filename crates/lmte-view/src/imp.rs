@@ -793,6 +793,10 @@ pub(crate) fn set_text(v: &super::MarkdownView, text: &str) {
     v.imp().replace_text(text);
 }
 
+pub(crate) fn note_saved_text(v: &super::MarkdownView, text: &str) {
+    v.imp().lmte_buffer().note_saved_text(text);
+}
+
 pub(crate) fn text(v: &super::MarkdownView) -> String {
     let b = v.buffer();
     b.text(&b.start_iter(), &b.end_iter(), true).to_string()

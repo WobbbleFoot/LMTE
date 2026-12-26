@@ -10,6 +10,9 @@
 //! menu, middle click) and while a drag hovers over it; `paste-done` and an
 //! idle close it. Programmatic insertions (file load, formatting controls,
 //! undo and redo) are never converted.
+//!
+//! It also keeps the modified flag true to the text last saved: GTK's undo
+//! can call a text unmodified that is not in the file (see [`Saved`]).
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -17,6 +20,7 @@ use gtk::subclass::prelude::*;
 use gtk4 as gtk;
 use sourceview5::subclass::prelude::*;
 use std::cell::Cell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Rewrites every line break (`\r\n`, `\r`, `\n`) of `text` to `eol`.
 /// Returns `None` when nothing changes.
@@ -65,6 +69,39 @@ pub(crate) fn convert_line_breaks(text: &str, eol: &str) -> Option<String> {
     Some(out)
 }
 
+/// The text of the last save or load, as its length in characters and a hash:
+/// the app deletes the draft and closes without asking when the buffer is not
+/// modified, and GTK's history forgets the save point when text is typed after
+/// it, so once an undo has passed that point it calls any text unmodified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    chars: usize,
+    hash: u64,
+}
+
+impl Saved {
+    fn of(text: &str) -> Self {
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        Saved {
+            chars: text.chars().count(),
+            hash: h.finish(),
+        }
+    }
+}
+
+/// What becomes of a `modified-changed` signal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Flag {
+    /// A save, a load or an edit: noted and passed on.
+    #[default]
+    Watch,
+    /// GTK's opinion in the middle of an undo or redo: nobody hears of it.
+    Hold,
+    /// The outcome of an undo or redo: passed on.
+    Pass,
+}
+
 pub(crate) mod imp {
     use super::*;
 
@@ -76,7 +113,11 @@ pub(crate) mod imp {
         /// The caret or the selection moved during the undo or redo going on,
         /// and nobody was told ([`LmteBuffer::history_step`]).
         pub caret_held: Cell<bool>,
-        /// Tests: undo and redo as GTK does them.
+        /// The text for which the buffer is not modified; `None`: no text
+        /// is (an unsaved draft).
+        pub saved: Cell<Option<Saved>>,
+        pub flag: Cell<Flag>,
+        /// Tests: undo and redo tell of the caret as GTK does.
         #[cfg(test)]
         pub tell_all: Cell<bool>,
         /// (start offset, inserted chars, inserted bytes) of the last insertion.
@@ -92,6 +133,8 @@ pub(crate) mod imp {
                 convert: Cell::new(0),
                 in_undo: Cell::new(false),
                 caret_held: Cell::new(false),
+                saved: Cell::new(Some(Saved::of(""))),
+                flag: Cell::new(Flag::Watch),
                 #[cfg(test)]
                 tell_all: Cell::new(false),
                 last_insert: Cell::new((0, 0, 0)),
@@ -120,6 +163,20 @@ pub(crate) mod imp {
                 if imp.in_undo.get() && (*mark == b.get_insert() || *mark == b.selection_bound()) {
                     imp.caret_held.set(true);
                     b.stop_signal_emission_by_name("mark-set");
+                }
+            });
+            self.obj().connect_modified_changed(|b| {
+                let imp = b.imp();
+                match imp.flag.get() {
+                    Flag::Hold => b.stop_signal_emission_by_name("modified-changed"),
+                    Flag::Pass => {}
+                    Flag::Watch if !b.is_modified() => b.note_own_text(),
+                    // No edit leaves an empty text empty: somebody says that
+                    // it is not saved (an empty draft of a file with text).
+                    Flag::Watch if b.chars() == 0 && imp.saved.get() == Some(Saved::of("")) => {
+                        imp.saved.set(None);
+                    }
+                    Flag::Watch => {}
                 }
             });
         }
@@ -175,12 +232,60 @@ impl LmteBuffer {
     /// Replace All of 5,323 matches spent 4 s on that and 0.3 s on its edits.
     fn history_step(&self, step: impl FnOnce()) {
         let imp = self.imp();
+        let was = self.is_modified();
+        imp.flag.set(Flag::Hold);
         imp.in_undo.set(true);
         step();
         imp.in_undo.set(false);
+        let modified = !self.holds_saved_text();
+        if self.is_modified() != modified {
+            self.set_modified(modified);
+        }
+        if modified != was {
+            imp.flag.set(Flag::Pass);
+            self.emit_by_name::<()>("modified-changed", &[]);
+        }
+        imp.flag.set(Flag::Watch);
         if imp.caret_held.replace(false) {
             let at = |m: &gtk::TextMark| self.iter_at_mark(m);
             self.select_range(&at(&self.get_insert()), &at(&self.selection_bound()));
+        }
+    }
+
+    fn chars(&self) -> usize {
+        self.char_count().max(0) as usize
+    }
+
+    fn all_text(&self) -> glib::GString {
+        self.text(&self.start_iter(), &self.end_iter(), true)
+    }
+
+    /// The buffer's text is the one last saved or loaded. The text is read
+    /// only when the length is right.
+    fn holds_saved_text(&self) -> bool {
+        self.imp()
+            .saved
+            .get()
+            .is_some_and(|s| s.chars == self.chars() && s == Saved::of(&self.all_text()))
+    }
+
+    fn note_own_text(&self) {
+        self.note_saved_text(&self.all_text());
+    }
+
+    /// `text` is what the file holds now.
+    pub fn note_saved_text(&self, text: &str) {
+        self.imp().saved.set(Some(Saved::of(text)));
+    }
+
+    /// Replaces the text and forgets the history. The new text counts as
+    /// saved once somebody sets the buffer unmodified.
+    pub fn replace_all_text(&self, text: &str) {
+        self.begin_irreversible_action();
+        self.set_text(text);
+        self.end_irreversible_action();
+        if self.is_modified() {
+            self.imp().saved.set(None);
         }
     }
 
