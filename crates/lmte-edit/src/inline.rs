@@ -5,7 +5,7 @@ use crate::text::{
     Bias, CharIndex, Edits, escaping_backslash_before, is_punct, next_char, prev_char,
 };
 use crate::{EditResult, InlineStyle, Selection};
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use std::ops::Range;
 
 fn marker(style: InlineStyle) -> &'static str {
@@ -191,7 +191,7 @@ fn selection_toggle(
 fn rendered(text: &str, style: InlineStyle) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let mut spans = Vec::new();
     let mut texts = Vec::new();
-    for (ev, r) in Parser::new_ext(text, crate::doc::options()).into_offset_iter() {
+    for (ev, r) in crate::doc::events(text) {
         match (ev, style) {
             (Event::Start(Tag::Strong), InlineStyle::Bold)
             | (Event::Start(Tag::Emphasis), InlineStyle::Italic)

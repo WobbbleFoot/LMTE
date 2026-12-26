@@ -43,7 +43,6 @@ fn one_megabyte_fixture_parse_time() {
         o.insert(pulldown_cmark::Options::ENABLE_TABLES);
         o.insert(pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
         o.insert(pulldown_cmark::Options::ENABLE_TASKLISTS);
-        o.insert(pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
         o.insert(pulldown_cmark::Options::ENABLE_GFM);
         let n = pulldown_cmark::Parser::new_ext(&src, o)
             .into_offset_iter()

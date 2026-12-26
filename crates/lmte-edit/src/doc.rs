@@ -8,18 +8,40 @@
 //! Lines follow CommonMark: they end at `\n`, `\r\n` or a lone `\r`.
 
 use crate::text::is_blank;
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use lmte_model::frontmatter::frontmatter;
+use pulldown_cmark::{Event, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 /// The parser options LMTE renders with (design: "Parser"). Never `Options::all()`.
-pub(crate) fn options() -> Options {
+fn options() -> Options {
     let mut o = Options::empty();
     o.insert(Options::ENABLE_TABLES);
     o.insert(Options::ENABLE_STRIKETHROUGH);
     o.insert(Options::ENABLE_TASKLISTS);
     o.insert(Options::ENABLE_GFM);
-    o.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     o
+}
+
+/// The parser's events with their byte ranges in `text`, as LMTE renders it:
+/// frontmatter (only at the very start) is one metadata block, and the rest
+/// is parsed on its own.
+pub(crate) fn events(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+    let front = frontmatter(text);
+    let body = front.map_or(0, |f| f.body);
+    let kind = MetadataBlockKind::YamlStyle;
+    front
+        .into_iter()
+        .flat_map(move |f| {
+            [
+                (Event::Start(Tag::MetadataBlock(kind)), 0..f.end),
+                (Event::End(TagEnd::MetadataBlock(kind)), 0..f.end),
+            ]
+        })
+        .chain(
+            Parser::new_ext(&text[body..], options())
+                .into_offset_iter()
+                .map(move |(ev, r)| (ev, body + r.start..body + r.end)),
+        )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,7 +311,7 @@ impl<'a> Doc<'a> {
         };
         let mut stack: Vec<Frame> = Vec::new();
         let mut image_depth = 0usize;
-        for (ev, r) in Parser::new_ext(text, options()).into_offset_iter() {
+        for (ev, r) in events(text) {
             match ev {
                 Event::Start(tag) => doc.start(tag, r, &mut stack, &mut image_depth),
                 Event::End(_) => {

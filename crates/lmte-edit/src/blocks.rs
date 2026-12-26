@@ -3,7 +3,7 @@
 use crate::doc::{ContKind, Doc, LeafKind, LineKind, Prefix, parse_atx, skip_ws};
 use crate::text::{Bias, CharIndex, Edits, is_blank};
 use crate::{EditResult, ListKind, Selection};
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -14,8 +14,7 @@ fn sel_bytes(text: &str, idx: &CharIndex, sel: Selection) -> (usize, usize) {
 
 /// Byte offsets where an ATX heading of each level starts in `text`.
 fn atx_starts(text: &str) -> Vec<(usize, u8)> {
-    let mut v: Vec<(usize, u8)> = Parser::new_ext(text, crate::doc::options())
-        .into_offset_iter()
+    let mut v: Vec<(usize, u8)> = crate::doc::events(text)
         .filter_map(|(ev, r)| match ev {
             Event::Start(Tag::Heading { level, .. }) => Some((r.start, level as u8)),
             _ => None,
@@ -86,6 +85,7 @@ pub(crate) fn set_heading(text: &str, sel: Selection, level: u8) -> EditResult {
     // Per line group: its edits and, for level > 0, where the new `#` run starts.
     let mut groups: Vec<(Edits, Option<usize>)> = Vec::new();
     let mut seen_setext: HashSet<usize> = HashSet::new();
+    let mut bared = Vec::new();
     for li in doc.touched_lines(s, e) {
         let kind = doc.line_kind(li);
         let line = doc.lines[li];
@@ -120,6 +120,7 @@ pub(crate) fn set_heading(text: &str, sel: Selection, level: u8) -> EditResult {
                     if let Some(c) = atx.closing {
                         ed.delete(c.start.max(atx.text_start)..c.end);
                     }
+                    bared.push(atx.text_start..line.content_end);
                 } else {
                     if atx.level == level {
                         continue;
@@ -191,6 +192,7 @@ pub(crate) fn set_heading(text: &str, sel: Selection, level: u8) -> EditResult {
         }
         kept
     } else {
+        escape_block_starts(text, &bared, &mut all);
         all
     };
     edits.finish(text, &idx, |m| Some(m.map_selection(sel)))
@@ -491,6 +493,7 @@ pub(crate) fn clear_lines(doc: &Doc, s: usize, e: usize, edits: &mut Edits) {
     let mut done: HashSet<(usize, usize)> = HashSet::new();
     let mut seen_setext: HashSet<usize> = HashSet::new();
     let mut removed: HashSet<usize> = HashSet::new();
+    let mut bared = Vec::new();
     for li in doc.touched_lines(s, e) {
         let kind = doc.line_kind(li);
         if matches!(kind, LineKind::Verbatim | LineKind::Table) {
@@ -536,6 +539,7 @@ pub(crate) fn clear_lines(doc: &Doc, s: usize, e: usize, edits: &mut Edits) {
                     if let Some(c) = atx.closing {
                         edits.delete(c.start.max(atx.text_start)..c.end);
                     }
+                    bared.push(atx.text_start..line.content_end);
                 }
             }
             LineKind::SetextText | LineKind::SetextUnderline => {
@@ -556,6 +560,86 @@ pub(crate) fn clear_lines(doc: &Doc, s: usize, e: usize, edits: &mut Edits) {
         }
     }
     strip_continuations(doc, &removed, &mut done, edits);
+    escape_block_starts(text, &bared, edits);
+}
+
+/// Keeps heading text that lost its `#` a paragraph: where what `edits` leaves
+/// of one of the ranges in `bared` (heading text to line end, in order) would
+/// start a list, quote, rule, fence or heading, a backslash goes in.
+fn escape_block_starts(text: &str, bared: &[Range<usize>], edits: &mut Edits) {
+    if bared.is_empty() {
+        return;
+    }
+    let done = edits.normalized();
+    let mut escapes = Edits::new();
+    for line in bared {
+        // The line after the edits, and where each piece of it comes from
+        // (`None`: written by an edit).
+        let mut left = String::new();
+        let mut pieces: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut pos = line.start;
+        let from = done.partition_point(|e| e.range.end <= line.start);
+        for e in &done[from..] {
+            if e.range.start >= line.end {
+                break;
+            }
+            if pos < e.range.start {
+                pieces.push((left.len(), Some(pos)));
+                left.push_str(&text[pos..e.range.start]);
+            }
+            pieces.push((left.len(), None));
+            left.push_str(&e.text);
+            pos = pos.max(e.range.end);
+        }
+        if pos < line.end {
+            pieces.push((left.len(), Some(pos)));
+            left.push_str(&text[pos..line.end]);
+        }
+        let Some(at) = block_start(&left) else {
+            continue;
+        };
+        let piece = pieces.partition_point(|&(p, _)| p <= at) - 1;
+        if let (p, Some(source)) = pieces[piece] {
+            escapes.insert(source + at - p, "\\");
+        }
+    }
+    edits.extend(escapes);
+}
+
+/// If `line` would not start a paragraph (or would underline the one above),
+/// the byte offset where a backslash makes it text.
+fn block_start(line: &str) -> Option<usize> {
+    let t = line.trim_start_matches([' ', '\t']);
+    let at = line.len() - t.len();
+    let t = t.trim_end_matches([' ', '\t']);
+    let first = t.chars().next()?;
+    let run = t.len() - t.trim_start_matches(first).len();
+    let rest = &t[run..];
+    let spaced = rest.is_empty() || rest.starts_with([' ', '\t']);
+    let rule =
+        || t.chars().all(|c| c == first || c == ' ' || c == '\t') && t.matches(first).count() >= 3;
+    let hit = match first {
+        '>' => true,
+        '#' => run <= 6 && spaced,
+        '-' => (run == 1 && spaced) || rest.is_empty() || rule(),
+        '*' => (run == 1 && spaced) || rule(),
+        '+' => run == 1 && spaced,
+        '_' => rule(),
+        '=' => rest.is_empty(),
+        '~' => run >= 3,
+        '`' => run >= 3 && !rest.contains('`'),
+        '0'..='9' => {
+            let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+            let after = &t[digits..];
+            let list = digits <= 9
+                && after
+                    .strip_prefix(['.', ')'])
+                    .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']));
+            return list.then_some(at + digits);
+        }
+        _ => false,
+    };
+    hit.then_some(at)
 }
 
 fn is_callout_title(s: &str) -> bool {

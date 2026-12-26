@@ -22,6 +22,7 @@
 pub mod applied;
 pub mod blocks;
 pub mod edit;
+pub mod frontmatter;
 pub mod offsets;
 
 #[cfg(test)]

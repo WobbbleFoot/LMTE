@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -745,6 +745,12 @@ pub enum InPlaceReason {
     HardLinked,
     DirectoryNotWritable,
     OwnedByOtherUser,
+    /// A new file cannot be given the file's group: we are not in it, or it has
+    /// no id in this sandbox.
+    GroupNotKept,
+    /// The file has a POSIX access control list a new file would not get, or
+    /// the folder would give a new file one that this file does not have.
+    AccessListNotKept,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -785,11 +791,16 @@ pub struct FileFacts {
     /// A file we create in its directory could be given that owner (true
     /// for root), so a replacement keeps the owner.
     pub can_chown: bool,
+    /// A file we create in its directory could be given its group.
+    pub can_chgrp: bool,
+    /// A file we create in its directory and give its mode would have the
+    /// same access control list (usually none).
+    pub same_acl: bool,
 }
 
 /// The save decision over recorded facts. In order: a target that is not
 /// writable is `ReadOnly`; more than one hard link, an unwritable directory,
-/// or an owner the replacement could not keep each need an in-place
+/// or an owner, group or access list the replacement could not keep each need an in-place
 /// confirmation; everything else is `Atomic`. A new file is `Atomic` when its
 /// directory is writable and `ReadOnly` when it is not.
 pub fn decide_save(facts: &SaveFacts) -> SavePlan {
@@ -808,6 +819,10 @@ pub fn decide_save(facts: &SaveFacts) -> SavePlan {
         SavePlan::NeedsInPlaceConfirm(InPlaceReason::DirectoryNotWritable)
     } else if file.uid != facts.our_uid && !file.can_chown {
         SavePlan::NeedsInPlaceConfirm(InPlaceReason::OwnedByOtherUser)
+    } else if !file.can_chgrp {
+        SavePlan::NeedsInPlaceConfirm(InPlaceReason::GroupNotKept)
+    } else if !file.same_acl {
+        SavePlan::NeedsInPlaceConfirm(InPlaceReason::AccessListNotKept)
     } else {
         SavePlan::Atomic
     }
@@ -833,7 +848,10 @@ fn save_facts(path: &Path) -> io::Result<SaveFacts> {
         Some(_) => return Err(not_regular()),
         None => None,
     };
-    let probe = probe_dir(target.dir_path(), existing.map(|m| m.uid()))?;
+    let probe = probe_dir(
+        target.dir_path(),
+        existing.map(|m| (m, target.path.as_path())),
+    )?;
     let our_uid = match probe {
         Some(p) => p.uid,
         None => process_uid()?,
@@ -845,6 +863,8 @@ fn save_facts(path: &Path) -> io::Result<SaveFacts> {
             nlinks: meta.nlink(),
             uid: meta.uid(),
             can_chown: probe.is_some_and(|p| p.can_chown),
+            can_chgrp: probe.is_some_and(|p| p.can_chgrp),
+            same_acl: probe.is_some_and(|p| p.same_acl),
         }),
     };
     Ok(SaveFacts {
@@ -898,25 +918,65 @@ fn changed() -> io::Error {
 struct Probe {
     uid: u32,
     can_chown: bool,
+    can_chgrp: bool,
+    same_acl: bool,
 }
 
 /// Creates and removes a file in `dir` to learn whether files can be created
-/// there, which owner they get, and whether one can be given `owner`.
-/// `Ok(None)`: the directory is not writable.
-fn probe_dir(dir: &Path, owner: Option<u32>) -> io::Result<Option<Probe>> {
+/// there, which owner they get, and whether one can be given the owner, group
+/// and access list of the file `like`. `Ok(None)`: the directory is not
+/// writable.
+fn probe_dir(dir: &Path, like: Option<(&fs::Metadata, &Path)>) -> io::Result<Option<Probe>> {
+    use std::os::unix::fs::fchown;
     let probe = match TempFile::create(dir, 0o600) {
         Ok(t) => t,
         Err(e) if denies_write(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let uid = probe.file.metadata()?.uid();
-    let can_chown = match owner {
-        Some(owner) if owner != uid => {
-            std::os::unix::fs::fchown(&probe.file, Some(owner), None).is_ok()
-        }
-        _ => true,
+    let new = probe.file.metadata()?;
+    let mut found = Probe {
+        uid: new.uid(),
+        can_chown: true,
+        can_chgrp: true,
+        same_acl: true,
     };
-    Ok(Some(Probe { uid, can_chown }))
+    if let Some((meta, path)) = like {
+        found.can_chgrp =
+            meta.gid() == new.gid() || fchown(&probe.file, None, Some(meta.gid())).is_ok();
+        // The group bits of the mode are part of the access list (its mask).
+        let mode = fs::Permissions::from_mode(meta.mode() & 0o777);
+        let _ = probe.file.set_permissions(mode);
+        found.same_acl = access_acl(path) == access_acl(&probe.path);
+        found.can_chown =
+            meta.uid() == new.uid() || fchown(&probe.file, Some(meta.uid()), None).is_ok();
+    }
+    Ok(Some(found))
+}
+
+/// The POSIX access control list of the file at `path`, in GIO's spelling, or
+/// `None` when it has only a mode.
+fn access_acl(path: &Path) -> Option<String> {
+    use gio::prelude::*;
+    const ACL: &str = "xattr-sys::system.posix_acl_access";
+    // Not `Vfs::local()`: gvfs drops a reference to that object it does not own
+    // when its daemon is missing, and the next use of it crashes.
+    let info = gio::File::for_path(path)
+        .query_info(
+            ACL,
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+    info.attribute_as_string(ACL).map(Into::into)
+}
+
+/// The id (`"uid"` or `"gid"`) shown for owners that are not mapped into this
+/// user namespace; 65534 unless the system was configured otherwise.
+fn overflow_id(kind: &str) -> u32 {
+    fs::read_to_string(format!("/proc/sys/kernel/overflow{kind}"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(65534)
 }
 
 /// Our uid, learned from a file created in the temp directory (std has no
@@ -983,6 +1043,9 @@ struct LinkFacts {
     dir_mode: u32,
     /// The uid following the link.
     our_uid: u32,
+    /// What the kernel reports for an owner that has no uid in this user
+    /// namespace ([`overflow_id`]).
+    overflow_uid: u32,
 }
 
 const S_ISVTX: u32 = 0o1000;
@@ -990,11 +1053,13 @@ const S_IWOTH: u32 = 0o0002;
 
 /// The kernel's `may_follow_link` (fs/namei.c, `fs.protected_symlinks = 1`):
 /// a link in a sticky, world-writable directory (such as /tmp) is followed only
-/// by the link's owner, or when the directory's owner also owns the link.
+/// by the link's owner, or when the directory's owner also owns the link. Inside
+/// a user namespace (Flatpak, rootless containers) root and every other user
+/// show the same overflow uid, so two of those do not count as the same owner.
 fn may_follow_link(f: &LinkFacts) -> bool {
     f.link_uid == f.our_uid
         || f.dir_mode & (S_ISVTX | S_IWOTH) != (S_ISVTX | S_IWOTH)
-        || f.dir_uid == f.link_uid
+        || (f.dir_uid == f.link_uid && f.link_uid != f.overflow_uid)
 }
 
 /// Why a save was refused: its path goes through `link`, a link another
@@ -1130,6 +1195,7 @@ fn resolve_as(path: &Path, our_uid: u32) -> io::Result<Target> {
                 dir_uid: dir.uid(),
                 dir_mode: dir.mode(),
                 our_uid,
+                overflow_uid: overflow_id("uid"),
             };
             if !may_follow_link(&facts) {
                 return Err(refused_link(&cand));
@@ -1186,8 +1252,10 @@ pub enum SaveMode {
 /// Writes `bytes` to `path`. Atomic: symlinks resolved as [`plan_save`]
 /// resolves them, temp file created exclusively (0600) in the target's
 /// directory, write, fsync, original mode, owner and group restored (owner
-/// failure ignored), rename, directory fsync. New files get 0666 minus the
-/// umask. InPlace: truncate + write + fsync of the resolved file.
+/// failure ignored; a group or access list that cannot be kept leaves the new
+/// file's group with no more rights than everyone has), rename, directory fsync. New files get 0666 minus the
+/// umask. InPlace: the resolved file is overwritten and fsynced; when that fails
+/// (a full disk), its old contents are put back.
 ///
 /// Both refuse a link another user made in a shared sticky folder
 /// (`PermissionDenied`) and a target that is not a regular file
@@ -1234,10 +1302,18 @@ fn save_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
             ));
         }
     };
-    let mut file = OpenOptions::new()
-        .write(true)
-        .custom_flags(O_NONBLOCK)
-        .open(&target.path)?;
+    let open = |read| {
+        OpenOptions::new()
+            .read(read)
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(&target.path)
+    };
+    // A file we may write but not read is saved without a way back.
+    let (file, readable) = match open(true) {
+        Err(e) if denies_write(&e) => (open(false)?, false),
+        file => (file?, true),
+    };
     let opened = file.metadata()?;
     if !opened.is_file() {
         return Err(not_regular());
@@ -1247,9 +1323,73 @@ fn save_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if !same_inode(&opened, meta) {
         return Err(changed());
     }
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    overwrite(&file, opened.len(), readable, bytes)
+}
+
+/// The file operations [`overwrite`] uses (tests make them fail).
+trait Disk {
+    fn read_exact_at(&self, buf: &mut [u8], at: u64) -> io::Result<()>;
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()>;
+    fn set_len(&self, len: u64) -> io::Result<()>;
+    fn sync(&self) -> io::Result<()>;
+}
+
+impl Disk for File {
+    fn read_exact_at(&self, buf: &mut [u8], at: u64) -> io::Result<()> {
+        FileExt::read_exact_at(self, buf, at)
+    }
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        FileExt::write_all_at(self, bytes, at)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        File::set_len(self, len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+/// Replaces the `old_len` bytes of `disk` by `bytes`. What the file grows by
+/// is written first, behind the old bytes, so a full disk is found before any
+/// of them changes; what it shrinks by is cut off last. When a step fails, the
+/// old contents are put back (with `readable`; otherwise only the old length).
+fn overwrite(disk: &impl Disk, old_len: u64, readable: bool, bytes: &[u8]) -> io::Result<()> {
+    let shared = bytes
+        .len()
+        .min(usize::try_from(old_len).unwrap_or(usize::MAX));
+    let (head, tail) = bytes.split_at(shared);
+    let mut old = vec![0; if readable { shared } else { 0 }];
+    disk.read_exact_at(&mut old, 0)?;
+    let mut changed = false;
+    let written = (|| {
+        if !tail.is_empty() {
+            disk.write_all_at(tail, old_len)?;
+            disk.sync()?;
+        }
+        changed = true;
+        disk.write_all_at(head, 0)?;
+        disk.sync()?;
+        disk.set_len(bytes.len() as u64)
+    })();
+    let Err(e) = written else {
+        // The new contents are complete: nothing to put back if this fails.
+        return disk.sync();
+    };
+    let mut back = Ok(());
+    if changed {
+        back = if readable {
+            disk.write_all_at(&old, 0)
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        };
+    }
+    if back.and(disk.set_len(old_len)).and(disk.sync()).is_ok() {
+        return Err(e);
+    }
+    Err(io::Error::new(
+        e.kind(),
+        format!("{e}. The old contents could not be put back, so the file on disk may be damaged."),
+    ))
 }
 
 /// Atomic write of a private file (mode 0600), used for session state and drafts.
@@ -1280,10 +1420,18 @@ fn atomic_write(
 ) -> io::Result<()> {
     let mut tmp = TempFile::create(dir, 0o600)?;
     tmp.file.write_all(bytes)?;
+    let mut mode = mode;
     if let Some((uid, gid)) = owner {
         // Failure is expected for another user's file; keep the group if we can.
         if std::os::unix::fs::fchown(&tmp.file, Some(uid), Some(gid)).is_err() {
             let _ = std::os::unix::fs::fchown(&tmp.file, None, Some(gid));
+        }
+        // [`plan_save`] asks before it comes to this. The group bits were meant
+        // for another group, or were the mask of an access list.
+        if tmp.file.metadata()?.gid() != gid
+            || (access_acl(target).is_some() && access_acl(&tmp.path).is_none())
+        {
+            mode = other_bits_for_group(mode);
         }
     }
     // After the owner change, which clears set-id bits. See `save` for why a
@@ -1297,6 +1445,11 @@ fn atomic_write(
     // The temp path now names the target: never remove it.
     tmp.keep = true;
     sync_dir(dir)
+}
+
+/// `mode` with the group allowed no more than everyone else, and no set-gid bit.
+fn other_bits_for_group(mode: u32) -> u32 {
+    mode & !0o2070 | (mode & 0o007) << 3 & mode & 0o070
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -1841,8 +1994,130 @@ mod tests {
                 dir_uid,
                 dir_mode,
                 our_uid,
+                overflow_uid: 65534,
             };
             assert_eq!(may_follow_link(&f), want, "{f:?}");
+        }
+    }
+
+    /// In a user namespace every owner but ours reads as the overflow uid:
+    /// equal owners of the link and its folder then prove nothing.
+    #[test]
+    fn unknown_owners_are_not_the_same_owner() {
+        let f = LinkFacts {
+            link_uid: 65534,
+            dir_uid: 65534,
+            dir_mode: 0o1777,
+            our_uid: 1000,
+            overflow_uid: 65534,
+        };
+        assert!(!may_follow_link(&f));
+        assert!(may_follow_link(&LinkFacts {
+            dir_mode: 0o755,
+            ..f
+        }));
+        assert!(may_follow_link(&LinkFacts {
+            link_uid: 1000,
+            ..f
+        }));
+    }
+
+    /// A file in memory whose operations fail from the `fail_at`-th on, for
+    /// `failures` of them; a failing write leaves half of its bytes behind.
+    struct FlakyDisk {
+        data: std::cell::RefCell<Vec<u8>>,
+        ops: std::cell::Cell<usize>,
+        fail_at: usize,
+        failures: usize,
+    }
+
+    impl FlakyDisk {
+        fn step(&self) -> io::Result<()> {
+            let n = self.ops.get();
+            self.ops.set(n + 1);
+            if (self.fail_at..self.fail_at + self.failures).contains(&n) {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Disk for FlakyDisk {
+        fn read_exact_at(&self, buf: &mut [u8], at: u64) -> io::Result<()> {
+            let at = at as usize;
+            buf.copy_from_slice(&self.data.borrow()[at..at + buf.len()]);
+            Ok(())
+        }
+        fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+            let ok = self.step();
+            let n = if ok.is_ok() {
+                bytes.len()
+            } else {
+                bytes.len() / 2
+            };
+            let (at, mut data) = (at as usize, self.data.borrow_mut());
+            let len = data.len().max(at + n);
+            data.resize(len, 0);
+            data[at..at + n].copy_from_slice(&bytes[..n]);
+            ok
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.step()?;
+            self.data.borrow_mut().resize(len as usize, 0);
+            Ok(())
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.step()
+        }
+    }
+
+    #[test]
+    fn a_failed_overwrite_leaves_the_old_contents() {
+        let old = b"the old contents".as_slice();
+        for new in [
+            b"".as_slice(),
+            b"short",
+            b"THE NEW CONTENTS",
+            b"new contents that are longer than the old",
+        ] {
+            let run = |old: &[u8], readable, fail_at, failures| {
+                let disk = FlakyDisk {
+                    data: old.to_vec().into(),
+                    ops: 0.into(),
+                    fail_at,
+                    failures,
+                };
+                let r = overwrite(&disk, old.len() as u64, readable, new);
+                (r, disk.ops.get(), disk.data.into_inner())
+            };
+            let (r, ops, data) = run(old, true, 0, 0);
+            r.unwrap();
+            assert_eq!(data, new);
+            assert_eq!(run(b"", true, 0, 0).2, new);
+            for at in 0..ops {
+                let (r, _, data) = run(old, true, at, 1);
+                let e = r.unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+                assert!(!e.to_string().contains("damaged"), "{e}");
+                // The last step only confirms the new length.
+                let want = if at + 1 == ops { new } else { old };
+                assert_eq!(data, want, "step {at} of saving {new:?}");
+                if at + 1 == ops {
+                    continue;
+                }
+                // The disk stays broken: say so.
+                let (r, _, _) = run(old, true, at, usize::MAX / 2);
+                assert!(r.unwrap_err().to_string().contains("damaged"));
+                // Growing fails before anything changes, also when unreadable.
+                let (r, _, data) = run(old, false, at, 1);
+                if !r.unwrap_err().to_string().contains("damaged") {
+                    assert_eq!(data, old);
+                }
+            }
+            if new.len() > old.len() {
+                assert_eq!(run(old, false, 0, 1).2, old);
+            }
         }
     }
 

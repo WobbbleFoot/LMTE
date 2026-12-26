@@ -12,13 +12,13 @@ use crate::ParseOptions;
 use crate::chars::CharIndex;
 use crate::lines::Lines;
 use crate::linkify;
+use lmte_model::frontmatter::frontmatter;
 use lmte_model::{
     Align, BlockSpan, CalloutKind, CodeBlockSpan, Decoration, DecorationKind, Document, GroupId,
     LinkKind, LinkSpan, MAX_ROLE_DEPTH, RevealGroup, Role, Span, TableRowSpan, TableSpan, TaskSpan,
 };
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, MetadataBlockKind, Options, Parser,
-    Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd,
 };
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -28,33 +28,43 @@ const NONE: u32 = u32::MAX;
 
 /// The parser options LMTE uses. Explicit on purpose: never `Options::all()`, no
 /// wikilinks, no heading attributes (panics with task lists, upstream #1200), no
-/// footnotes, no math, no smart punctuation.
+/// footnotes, no math, no smart punctuation, no metadata blocks
+/// ([`lmte_model::frontmatter`] says why).
 pub(crate) fn options() -> Options {
     let mut o = Options::empty();
     o.insert(Options::ENABLE_TABLES);
     o.insert(Options::ENABLE_STRIKETHROUGH);
     o.insert(Options::ENABLE_TASKLISTS);
-    o.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     o.insert(Options::ENABLE_GFM);
     o
 }
 
 pub(crate) fn build(src: &str, opts: &ParseOptions) -> Document {
-    let parser = Parser::new_ext(src, options());
+    // Frontmatter is found here, and the parser sees the text after it: offsets
+    // it reports count from `body`.
+    let front = frontmatter(src);
+    let body = front.map_or(0, |f| f.body);
+    let parser = Parser::new_ext(&src[body..], options());
     // The first pass runs inside `new_ext`, so every definition is known up front.
     let mut defs: Vec<Def> = parser
         .reference_definitions()
         .iter()
         .map(|(label, d)| Def {
-            s: d.span.start,
-            e: d.span.end,
+            s: body + d.span.start,
+            e: body + d.span.end,
             footnote: label.starts_with('^'),
         })
         .collect();
     defs.sort_by_key(|d| (d.s, d.e));
     let mut b = Builder::new(src, opts, defs);
+    if let Some(f) = front {
+        b.begin_block(0);
+        b.frontmatter(0, f.end);
+        b.end_block(f.end);
+        b.gap_floor = body;
+    }
     for (ev, r) in parser.into_offset_iter() {
-        b.event(ev, r.start, r.end);
+        b.event(ev, body + r.start, body + r.end);
     }
     b.finish()
 }
@@ -172,11 +182,6 @@ enum Frame {
         lang: Option<String>,
         text: Option<(usize, usize)>,
     },
-    Meta {
-        start: usize,
-        end: usize,
-        real: bool,
-    },
     Html,
     Table(Box<TableFrame>),
     Row {
@@ -234,9 +239,9 @@ struct Builder<'a> {
     quote_depth: u32,
     list_depth: u32,
     in_code: u32,
-    in_meta: u32,
     in_html: u32,
     in_link: u32,
+    in_cell: u32,
     /// Inside a container past the nesting cap: count of open Start events skipped.
     skip: usize,
     capped: Vec<(usize, usize)>,
@@ -315,9 +320,9 @@ impl<'a> Builder<'a> {
             quote_depth: 0,
             list_depth: 0,
             in_code: 0,
-            in_meta: 0,
             in_html: 0,
             in_link: 0,
+            in_cell: 0,
             skip: 0,
             capped: Vec::new(),
             gap_floor: 0,
@@ -667,18 +672,6 @@ impl<'a> Builder<'a> {
                 self.in_html += 1;
                 Frame::Html
             }
-            Tag::MetadataBlock(kind) => {
-                self.in_meta += 1;
-                // Only a YAML block at the very start is frontmatter. pulldown-cmark also
-                // accepts `---` blocks further down; those stay literal text.
-                let real =
-                    s == 0 && self.stack.is_empty() && matches!(kind, MetadataBlockKind::YamlStyle);
-                Frame::Meta {
-                    start: s,
-                    end: e,
-                    real,
-                }
-            }
             Tag::Table(align) => {
                 let (first, last) = (self.line_of(s), self.trimmed_last(s, e));
                 self.set_leaf(first, last + 1, Role::TableRow);
@@ -713,7 +706,10 @@ impl<'a> Builder<'a> {
                 header: false,
                 cells: Vec::new(),
             },
-            Tag::TableCell => Frame::Cell { start: s, end: e },
+            Tag::TableCell => {
+                self.in_cell += 1;
+                Frame::Cell { start: s, end: e }
+            }
             Tag::Emphasis => {
                 self.emphasis(s, e, 1, Role::Emphasis);
                 Frame::Other
@@ -841,12 +837,6 @@ impl<'a> Builder<'a> {
                 self.in_code -= 1;
                 self.code_block(start, end, fenced, lang, text);
             }
-            Frame::Meta { start, end, real } => {
-                self.in_meta -= 1;
-                if real {
-                    self.frontmatter(start, end);
-                }
-            }
             Frame::Html => self.in_html -= 1,
             Frame::Table(t) => self.table_end(*t),
             Frame::Row {
@@ -855,6 +845,7 @@ impl<'a> Builder<'a> {
                 cells,
             } => self.row_end(start, header, cells),
             Frame::Cell { start, end } => {
+                self.in_cell -= 1;
                 if let Some(Frame::Row { cells, .. }) = self.stack.last_mut() {
                     cells.push((start, end));
                 }
@@ -1653,6 +1644,14 @@ impl<'a> Builder<'a> {
         self.hidden(s, s + n, g);
         self.hidden(e - n, e, g);
         self.push(s + n, e - n, Role::InlineCode, None);
+        // GFM drops the backslash of `\|` in a table cell, in code as elsewhere.
+        if self.in_cell > 0 {
+            for i in s + n..e - n {
+                if self.at(i) == b'\\' && self.at(i + 1) == b'|' {
+                    self.hidden(i, i + 1, g);
+                }
+            }
+        }
     }
 
     fn text(&mut self, s: usize, e: usize) {
@@ -1662,7 +1661,7 @@ impl<'a> Builder<'a> {
             }
             return;
         }
-        if self.in_meta > 0 || self.in_html > 0 {
+        if self.in_html > 0 {
             return;
         }
         // A backslash escape is the one-byte gap pulldown-cmark leaves before the text.

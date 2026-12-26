@@ -58,7 +58,8 @@ More screenshots: [tasks and callouts (light)](docs/screenshots/light-tasks-call
   also reported on stderr). `lmte file://server/x.md` sends it to the running window; with nothing else to open
   and no LMTE running, it opens a window with an Untitled tab to show the message.
 - **Saves never follow a planted link**: a save whose path goes through a link another user made in a shared
-  folder such as /tmp is refused, and the message offers **Save As…** to choose another name or folder.
+  folder such as /tmp is refused, and the message offers **Save As…** to choose another name or folder. (In the
+  Flatpak also a link the system's administrator made there: the sandbox cannot tell the two apart.)
 
 ## Keyboard
 
@@ -106,7 +107,8 @@ link itself before anything is opened:
   says why, and it can only be copied.
 - A **relative link** (`notes.md`, `../plan.md#tasks`) is resolved against the document's folder and
   canonicalized. It opens in a new LMTE tab only if it is a regular `.md`, `.markdown` or `.txt` file; it never
-  reaches the system opener. A query (`x.md?q=1`) is refused. `#anchor` links scroll to the matching heading.
+  reaches the system opener. A query (`x.md?q=1`) is refused, and so is a path into an automounter's folder such as
+  `/net`, where only looking at `/net/HOST` would contact that host. `#anchor` links scroll to the matching heading.
 - Images are never loaded: LMTE shows the alt text and the path.
 
 ## Building
@@ -152,7 +154,7 @@ The binary is `target/release/lmte`. Run it with `cargo run --release -- file.md
 
 [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) builds LMTE from the source of the v0.1.0 release, runs the
 tests that need no display and makes a package that pacman can upgrade and remove. In an empty folder with a copy
-of that file:
+of that file from the `main` branch (the copy inside the v0.1.0 source has no checksum yet):
 
 ```sh
 makepkg -si
@@ -163,7 +165,8 @@ makepkg -si
 ### Flatpak
 
 [packaging/flatpak/](packaging/flatpak/) has the manifest, for any distribution with Flatpak. It uses the GNOME 51
-runtime. With the `flathub` remote set up for your user:
+runtime. Use the manifest from the `main` branch: the copy inside the v0.1.0 source has no commit id yet. With the
+`flathub` remote set up for your user:
 
 ```sh
 flatpak install --user flathub org.flatpak.Builder
@@ -221,9 +224,10 @@ Settings are stored in `~/.config/lmte/settings.ini`; open tabs and unsaved draf
 ## Known limitations
 
 - **Screen readers read the raw Markdown** in Formatted view, markers included.
-- **ACLs and extended attributes are not kept** when a file is saved (the atomic save writes a new file; the
-  mode is kept). Hard-linked files, files owned by someone else and files in a read-only folder are saved in place
-  after a prompt instead.
+- **Extended attributes are not kept** when a file is saved (the atomic save writes a new file with the old mode).
+  Where a new file would lose the owner, the group or the access control list (ACL), or break a hard link, and in a
+  read-only folder, LMTE asks to save in place instead. That is not atomic, but a failed write, such as on a full
+  disk, puts the old contents back.
 - **The document font is not bundled.** Selawik (window chrome) and JetBrains Mono (code) ship with LMTE; document
   text uses Noto Sans when it is installed, otherwise your system's default sans-serif.
 - No file watching: if another program changes an open file, the last save wins.
@@ -255,10 +259,14 @@ Settings are stored in `~/.config/lmte/settings.ini`; open tabs and unsaved draf
   formatting follows within about 90 ms (p95), also while you type without stopping; in a table, columns
   re-align 300 ms after you stop typing in them. Replace All of thousands of matches in a 1 MB file does LMTE's
   part in slices under 8 ms, but GTK pauses the window for about 20-30 ms after it while it lays out the changed
-  lines, and for about 85 ms after its undo; the undo itself takes about 1.6 s (0.6 s in a plain GtkSourceView).
-- Code blocks are highlighted whole, on every change: typing in a code block of 100 KB or more pauses the window
-  for about 1 ms per KB of the block each time the highlight is redone (about 200 ms for 190 KB). Blocks over
-  256 KB are shown without colours.
+  lines, and for about 85 ms after its undo. The undo is one step that holds the window until all its edits are
+  made.
+- Code blocks over 4,096 characters are highlighted in short steps, so typing in them does not pause the window for
+  the whole block. After opening a large block, or after an edit that changes the rest of it (such as an opening
+  `"""`), its colours fill in over a moment, and the first block in a language can pause the window for about 50 ms
+  (measured on a loaded machine). Blocks over 256K characters are shown without colours.
+- Large tables pause the window while their columns are re-aligned, 300 ms after you stop typing in them: about 0.2 s
+  for 200 rows of 10 columns and 1-2 s for 1,900 rows (measured on a loaded machine).
 
 ## Development
 
@@ -315,12 +323,12 @@ no running desktop; use the script's `png` command for pictures there (rendered 
 virtual monitor's scale; `RENDERER=cairo` sets `GSK_RENDERER`; `KEEP_ENV=1` keeps the last run's session (to test
 restore); `FAKE_PORTAL=1 LMTE_ENV=LMTE_TEST_PORTAL=1` sends links to a stand-in OpenURI portal, as inside Flatpak;
 `FAKE_SESSION=1` adds a stand-in logind and logout (`logout.txt`).
-`ci/selftest/` has scripts for these (long-line question, session restore, lazily restored tabs
-(`lazy-restore-1.txt` to `-4.txt`), a restored tab that cannot be read and Save all (`unreadable-restore-1.txt`
-and `-2.txt`), a restored caret that stays in view, find and replace, keyboard focus,
-drafts that cannot be written, logout, the Flatpak theme, refused files, portal, menus, renderer
-pictures, and `screenshots.txt`, which makes `docs/screenshots/`). The script exits 0 only
-when every step passed, 1 when one failed and 2 when LMTE could not run at all.
+`ci/selftest/` has scripts for these (the status bar (`status-bar.txt`), the long-line question, session restore,
+lazily restored tabs (`lazy-restore-1.txt` to `-4.txt`), a restored tab that cannot be read and Save all
+(`unreadable-restore-1.txt` and `-2.txt`), a restored caret that stays in view, find and replace, keyboard focus,
+drafts that cannot be written, logout, the Flatpak theme, refused files, portal, menus, renderer pictures, and
+`screenshots.txt`, which makes `docs/screenshots/`). The script exits 0 only when every step passed, 1 when one
+failed and 2 when LMTE could not run at all.
 `ci/render-compare.sh OUTDIR` renders the same documents with each renderer at 1, 1.25, 1.5 and 2x and reports
 where the pictures differ.
 
@@ -329,9 +337,10 @@ its only display on a private session bus, so the GTK tests never connect to you
 
 ### Benchmarks
 
-`ci/bench.sh OUTDIR [startup] [rss] [typing] [open] [scroll] [restore] [session]` measures a release build in the same
-private headless mutter, waiting before every launch until the CPU has been at least 85 % idle for 2 s
-(`IDLE_MIN`, `IDLE_SECS`). It prints min / median / p95 / max and keeps the raw logs in `OUTDIR/raw/`:
+`ci/bench.sh OUTDIR [startup] [rss] [typing] [typing-code] [open] [scroll] [replace] [show] [restore] [session]`
+measures a release build in the same private headless mutter, waiting before every launch until the CPU has been at
+least 85 % idle for 2 s (`IDLE_MIN`, `IDLE_SECS`). It prints min / median / p95 / max and keeps the raw logs in
+`OUTDIR/raw/`:
 
 - `startup`: 10 launches per renderer (`RUNS`) after one warm-up, exec to first painted frame
   (`LMTE_TRACE_STARTUP=1`) and the start-up phases;
@@ -340,6 +349,9 @@ private headless mutter, waiting before every launch until the CPU has been at l
   time until formatted, frames (`paints=`) and frames that drew (`painted=`)); before each place it waits until GTK
   has laid out every line and the scrollbars have faded out; keystrokes come at 30 per second, each moved by a
   seeded 0-16.7 ms so they meet the frame clock at every phase (`LMTE_BENCH_JITTER=0` for a fixed rate);
+  `TYPING_DOC` and `TYPING_OFFSETS` choose another document and character offsets;
+- `typing-code`: typing in the middle of one 190 KB code block; `replace`: Replace All in the 1 MB file and its undo;
+  `show`: showing the 1 MB tab of a restored session for the first time;
 - `open`: `LMTE_BENCH_OPEN` on generated 1 MB, 2 MB, 10 MB and 5 MB-on-one-line files (first paint, longest stall,
   2 s of scrolling with dropped frames, typing);
 - `scroll`: the 1 MB file only; `restore`: a restored session with the caret at the end of the 1 MB file (first
@@ -347,10 +359,11 @@ private headless mutter, waiting before every launch until the CPU has been at l
 - `session`: a restored session of ten tabs (a 100 KB file active, the 1 MB fixture, an Untitled draft, the
   5 MB-on-one-line file and six small documents): first frame and VmRSS 10 s after start.
 
-`RENDERERS="vulkan cairo"` (default; `default` leaves `GSK_RENDERER` unset), `LMTE_BIN`, `SIZE` and `SCALE` choose
-what is measured. `LMTE_BIN_B` pairs a second binary with it in `startup` and `session`: after each gate both are
-launched, in alternating order, so they meet the same load on a shared machine (`LMTE_ENV_A` and `LMTE_ENV_B` add
-variables to either, for example `VK_LOADER_DRIVERS_SELECT=*` to leave the Vulkan loader as it is).
+`RENDERERS="vulkan cairo"` (default; `default` leaves `GSK_RENDERER` unset), `LMTE_BIN`, `SIZE` and `SCALE` choose what
+is measured. `LMTE_BIN_B` pairs a second binary with it in `startup`, `session`, `typing`, `typing-code`, `replace` and
+`show`: after each gate both are launched, in alternating order, so they meet the same load on a shared machine
+(`LMTE_ENV_A` and `LMTE_ENV_B` add variables to either, for example `VK_LOADER_DRIVERS_SELECT=*` to leave the Vulkan
+loader as it is).
 
 ## Licence
 

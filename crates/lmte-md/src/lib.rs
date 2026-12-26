@@ -35,8 +35,8 @@
 //! those lines are hidden by their own spans), so they collapse. List indentation is
 //! left as typed; only the marker is styled.
 //!
-//! Only a YAML block that starts at offset 0 is frontmatter; `---` blocks that
-//! pulldown-cmark accepts further down stay literal text. Email autolinks get a
+//! Only a YAML block that starts at offset 0 is frontmatter; further down, `---` is
+//! a rule (or a setext underline), whatever follows it. Email autolinks get a
 //! `mailto:` destination; `www.` bare URLs get `http://`.
 //!
 //! Caps: a quote or list nested deeper than [`ParseOptions::max_depth`] (quotes and
@@ -164,7 +164,6 @@ mod tests {
         let want = Options::ENABLE_TABLES
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
             | Options::ENABLE_GFM;
         assert_eq!(o, want);
         for bad in [
@@ -174,6 +173,7 @@ mod tests {
             Options::ENABLE_OLD_FOOTNOTES,
             Options::ENABLE_MATH,
             Options::ENABLE_SMART_PUNCTUATION,
+            Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
             Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS,
             Options::ENABLE_DEFINITION_LIST,
             Options::ENABLE_SUPERSCRIPT,

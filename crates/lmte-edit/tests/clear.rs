@@ -137,3 +137,39 @@ fn random_documents_stay_valid() {
         check(&text, &r);
     }
 }
+
+/// Text that would start a block without its `#` gets a backslash.
+#[test]
+fn heading_text_stays_text() {
+    for (heading, want) in [
+        ("## 1. Overview‸", "1\\. Overview‸"),
+        ("## 12) x‸", "12\\) x‸"),
+        ("### - x‸", "\\- x‸"),
+        ("# + x‸", "\\+ x‸"),
+        ("# * x‸", "\\* x‸"),
+        ("# -‸", "\\-‸"),
+        ("# > x‸", "\\> x‸"),
+        ("# # x‸", "\\# x‸"),
+        ("# --- #‸", "\\---‸"),
+        ("# * * *‸", "\\* * *‸"),
+        ("# ===‸", "\\===‸"),
+        ("# ~~~ x‸", "\\~~~ x‸"),
+        ("# ```rust‸", "\\```rust‸"),
+        // Nothing to escape.
+        ("# 1.5 x‸", "1.5 x‸"),
+        ("# 1234567890. x‸", "1234567890. x‸"),
+        ("# -5 x‸", "-5 x‸"),
+        ("# #tag‸", "#tag‸"),
+        ("# --x‸", "--x‸"),
+        ("# = x‸", "= x‸"),
+    ] {
+        assert_eq!(clear(heading), want, "{heading:?}");
+        let quoted = format!("> {heading}");
+        let want = want.to_string();
+        assert_eq!(clear(&quoted), want, "{quoted:?}");
+    }
+    // Also when inline markers in front of the number go with the hashes.
+    assert_eq!(clear("«## **1. Overview**»"), "«1\\. Overview»");
+    assert_eq!(clear("«## **1.** Overview»"), "«1\\. Overview»");
+    assert_eq!(clear("«## `1. x`»").replace(['«', '»'], ""), "1\\. x");
+}
