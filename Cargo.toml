@@ -48,5 +48,7 @@ codegen-units = 1
 panic = "unwind"
 strip = "symbols"
 
-[profile.dev.package."*"]
+# The Markdown parser runs in most tests. Name crates here instead of using
+# "*": the wildcard also optimises macros, build scripts and GTK bindings.
+[profile.dev.package.pulldown-cmark]
 opt-level = 2
