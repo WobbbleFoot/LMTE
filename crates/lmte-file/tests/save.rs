@@ -542,6 +542,42 @@ fn a_group_that_cannot_be_kept_asks_and_never_widens_access() {
     assert_eq!(mode(&f), 0o644, "our own group may do no more than others");
 }
 
+/// On a disk without room for the new text, the old text survives. Runs in a
+/// namespace of its own, where it may mount a small tmpfs.
+#[test]
+fn in_place_save_on_a_full_disk_keeps_the_old_contents() {
+    let dir = TempDir::new("full-disk");
+    if let Some(mount) = std::env::var_os("LMTE_TEST_MOUNT") {
+        let f = Path::new(&mount).join("a.md");
+        let old = vec![b'o'; 200_000];
+        fs::write(&f, &old).unwrap();
+        let e = save(&f, &vec![b'n'; 2_000_000], SaveMode::InPlace).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::StorageFull, "{e}");
+        assert!(fs::read(&f).unwrap() == old);
+        save(&f, b"fits", SaveMode::InPlace).unwrap();
+        assert_eq!(fs::read(&f).unwrap(), b"fits");
+        println!("ran on the small disk");
+        return;
+    }
+    let out = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--", "sh", "-c"])
+        .arg("mount -t tmpfs -o size=1m tmpfs \"$LMTE_TEST_MOUNT\" || exit 77; exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "in_place_save_on_a_full_disk_keeps_the_old_contents",
+        ])
+        .arg("--nocapture")
+        .env("LMTE_TEST_MOUNT", dir.path())
+        .output();
+    match out {
+        Ok(out) if String::from_utf8_lossy(&out.stdout).contains("running 1 test") => {
+            assert!(out.status.success(), "{out:?}");
+        }
+        _ => eprintln!("skipped: cannot mount a small disk here"),
+    }
+}
+
 fn setfacl(args: &[&str], path: &Path) -> bool {
     std::process::Command::new("setfacl")
         .args(args)

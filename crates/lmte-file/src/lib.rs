@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1254,7 +1254,8 @@ pub enum SaveMode {
 /// directory, write, fsync, original mode, owner and group restored (owner
 /// failure ignored; a group or access list that cannot be kept leaves the new
 /// file's group with no more rights than everyone has), rename, directory fsync. New files get 0666 minus the
-/// umask. InPlace: truncate + write + fsync of the resolved file.
+/// umask. InPlace: the resolved file is overwritten and fsynced; when that fails
+/// (a full disk), its old contents are put back.
 ///
 /// Both refuse a link another user made in a shared sticky folder
 /// (`PermissionDenied`) and a target that is not a regular file
@@ -1301,10 +1302,18 @@ fn save_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
             ));
         }
     };
-    let mut file = OpenOptions::new()
-        .write(true)
-        .custom_flags(O_NONBLOCK)
-        .open(&target.path)?;
+    let open = |read| {
+        OpenOptions::new()
+            .read(read)
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(&target.path)
+    };
+    // A file we may write but not read is saved without a way back.
+    let (file, readable) = match open(true) {
+        Err(e) if denies_write(&e) => (open(false)?, false),
+        file => (file?, true),
+    };
     let opened = file.metadata()?;
     if !opened.is_file() {
         return Err(not_regular());
@@ -1314,9 +1323,73 @@ fn save_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if !same_inode(&opened, meta) {
         return Err(changed());
     }
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    overwrite(&file, opened.len(), readable, bytes)
+}
+
+/// The file operations [`overwrite`] uses (tests make them fail).
+trait Disk {
+    fn read_exact_at(&self, buf: &mut [u8], at: u64) -> io::Result<()>;
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()>;
+    fn set_len(&self, len: u64) -> io::Result<()>;
+    fn sync(&self) -> io::Result<()>;
+}
+
+impl Disk for File {
+    fn read_exact_at(&self, buf: &mut [u8], at: u64) -> io::Result<()> {
+        FileExt::read_exact_at(self, buf, at)
+    }
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        FileExt::write_all_at(self, bytes, at)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        File::set_len(self, len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+/// Replaces the `old_len` bytes of `disk` by `bytes`. What the file grows by
+/// is written first, behind the old bytes, so a full disk is found before any
+/// of them changes; what it shrinks by is cut off last. When a step fails, the
+/// old contents are put back (with `readable`; otherwise only the old length).
+fn overwrite(disk: &impl Disk, old_len: u64, readable: bool, bytes: &[u8]) -> io::Result<()> {
+    let shared = bytes
+        .len()
+        .min(usize::try_from(old_len).unwrap_or(usize::MAX));
+    let (head, tail) = bytes.split_at(shared);
+    let mut old = vec![0; if readable { shared } else { 0 }];
+    disk.read_exact_at(&mut old, 0)?;
+    let mut changed = false;
+    let written = (|| {
+        if !tail.is_empty() {
+            disk.write_all_at(tail, old_len)?;
+            disk.sync()?;
+        }
+        changed = true;
+        disk.write_all_at(head, 0)?;
+        disk.sync()?;
+        disk.set_len(bytes.len() as u64)
+    })();
+    let Err(e) = written else {
+        // The new contents are complete: nothing to put back if this fails.
+        return disk.sync();
+    };
+    let mut back = Ok(());
+    if changed {
+        back = if readable {
+            disk.write_all_at(&old, 0)
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        };
+    }
+    if back.and(disk.set_len(old_len)).and(disk.sync()).is_ok() {
+        return Err(e);
+    }
+    Err(io::Error::new(
+        e.kind(),
+        format!("{e}. The old contents could not be put back, so the file on disk may be damaged."),
+    ))
 }
 
 /// Atomic write of a private file (mode 0600), used for session state and drafts.
@@ -1947,6 +2020,105 @@ mod tests {
             link_uid: 1000,
             ..f
         }));
+    }
+
+    /// A file in memory whose operations fail from the `fail_at`-th on, for
+    /// `failures` of them; a failing write leaves half of its bytes behind.
+    struct FlakyDisk {
+        data: std::cell::RefCell<Vec<u8>>,
+        ops: std::cell::Cell<usize>,
+        fail_at: usize,
+        failures: usize,
+    }
+
+    impl FlakyDisk {
+        fn step(&self) -> io::Result<()> {
+            let n = self.ops.get();
+            self.ops.set(n + 1);
+            if (self.fail_at..self.fail_at + self.failures).contains(&n) {
+                Err(io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Disk for FlakyDisk {
+        fn read_exact_at(&self, buf: &mut [u8], at: u64) -> io::Result<()> {
+            let at = at as usize;
+            buf.copy_from_slice(&self.data.borrow()[at..at + buf.len()]);
+            Ok(())
+        }
+        fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+            let ok = self.step();
+            let n = if ok.is_ok() {
+                bytes.len()
+            } else {
+                bytes.len() / 2
+            };
+            let (at, mut data) = (at as usize, self.data.borrow_mut());
+            let len = data.len().max(at + n);
+            data.resize(len, 0);
+            data[at..at + n].copy_from_slice(&bytes[..n]);
+            ok
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.step()?;
+            self.data.borrow_mut().resize(len as usize, 0);
+            Ok(())
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.step()
+        }
+    }
+
+    #[test]
+    fn a_failed_overwrite_leaves_the_old_contents() {
+        let old = b"the old contents".as_slice();
+        for new in [
+            b"".as_slice(),
+            b"short",
+            b"THE NEW CONTENTS",
+            b"new contents that are longer than the old",
+        ] {
+            let run = |old: &[u8], readable, fail_at, failures| {
+                let disk = FlakyDisk {
+                    data: old.to_vec().into(),
+                    ops: 0.into(),
+                    fail_at,
+                    failures,
+                };
+                let r = overwrite(&disk, old.len() as u64, readable, new);
+                (r, disk.ops.get(), disk.data.into_inner())
+            };
+            let (r, ops, data) = run(old, true, 0, 0);
+            r.unwrap();
+            assert_eq!(data, new);
+            assert_eq!(run(b"", true, 0, 0).2, new);
+            for at in 0..ops {
+                let (r, _, data) = run(old, true, at, 1);
+                let e = r.unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+                assert!(!e.to_string().contains("damaged"), "{e}");
+                // The last step only confirms the new length.
+                let want = if at + 1 == ops { new } else { old };
+                assert_eq!(data, want, "step {at} of saving {new:?}");
+                if at + 1 == ops {
+                    continue;
+                }
+                // The disk stays broken: say so.
+                let (r, _, _) = run(old, true, at, usize::MAX / 2);
+                assert!(r.unwrap_err().to_string().contains("damaged"));
+                // Growing fails before anything changes, also when unreadable.
+                let (r, _, data) = run(old, false, at, 1);
+                if !r.unwrap_err().to_string().contains("damaged") {
+                    assert_eq!(data, old);
+                }
+            }
+            if new.len() > old.len() {
+                assert_eq!(run(old, false, 0, 1).2, old);
+            }
+        }
     }
 
     #[test]

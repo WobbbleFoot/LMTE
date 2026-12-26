@@ -220,9 +220,10 @@ Settings are stored in `~/.config/lmte/settings.ini`; open tabs and unsaved draf
 ## Known limitations
 
 - **Screen readers read the raw Markdown** in Formatted view, markers included.
-- **ACLs and extended attributes are not kept** when a file is saved (the atomic save writes a new file; the
-  mode is kept). Hard-linked files, files owned by someone else and files in a read-only folder are saved in place
-  after a prompt instead.
+- **Extended attributes are not kept** when a file is saved (the atomic save writes a new file with the old mode).
+  Where a new file would lose the owner, the group or the access control list (ACL), or break a hard link, and in a
+  read-only folder, LMTE asks to save in place instead. That is not atomic, but a failed write, such as on a full
+  disk, puts the old contents back.
 - **The document font is not bundled.** Selawik (window chrome) and JetBrains Mono (code) ship with LMTE; document
   text uses Noto Sans when it is installed, otherwise your system's default sans-serif.
 - No file watching: if another program changes an open file, the last save wins.
