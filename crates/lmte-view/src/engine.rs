@@ -957,6 +957,9 @@ impl Engine {
             && r.start < r.end
         {
             self.queue.push_front(r);
+            // (It can be far from the screen.)
+            let near = self.near.clone();
+            self.prioritize_queue(&near);
         }
     }
 
@@ -1102,7 +1105,7 @@ impl Engine {
                     .items_region
                     .as_ref()
                     .is_none_or(|r| meets(r, &self.near)))
-            || self.queue.front().is_some_and(|r| meets(r, &self.near))
+            || self.queue.iter().any(|r| meets(r, &self.near))
     }
 
     /// Overlay work waits in [`Engine::near`].
@@ -2180,6 +2183,34 @@ mod tests {
         let mut all = q.clone();
         ranges::normalize(&mut all);
         assert_eq!(all, vec![0..300]);
+    }
+
+    /// A caret move drops the pending items and queues their region again:
+    /// the work near the screen stays first, and is known to be left.
+    #[test]
+    fn dropped_items_far_away_do_not_go_before_the_work_near_the_screen() {
+        let mut e = Engine {
+            items: vec![Item {
+                add: true,
+                range: 10..20,
+                role: Role::Strong,
+            }]
+            .into(),
+            items_region: Some(0..100),
+            queue: vec![100..200, 200..300, 300..400].into(),
+            ..Default::default()
+        };
+        e.prioritize(&(220..260));
+        assert!(e.near_main_work());
+        e.invalidate_items();
+        assert!(e.near_main_work());
+        assert_eq!(e.queue[0], 220..260);
+        let mut all: Vec<CharRange> = e.queue.iter().cloned().collect();
+        ranges::normalize(&mut all);
+        assert_eq!(all, vec![0..400], "nothing is lost");
+        // Also when something else queued work in front.
+        e.queue.push_front(500..600);
+        assert!(e.near_main_work());
     }
 
     #[test]
