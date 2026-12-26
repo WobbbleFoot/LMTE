@@ -23,20 +23,21 @@ Owner approved building milestones 1–4 in one run (2026-12-17), then a review.
 
 | # | Scope | Status |
 |---|---|---|
-| 0 | Probes (hiding, re-tag speed, tables) | Done on Arch (GTK 4.24.2) as lmte-view tests and the release benchmarks below; the Debian 13 half waits for podman |
-| 1 | Window shell, open/save/Save As, atomic save, single instance, .desktop | Built and tested; CI runs locally (`ci/run-local.sh`); the Debian 13 CI job waits for podman |
+| 0 | Probes (hiding, re-tag speed, tables) | Done on Arch (GTK 4.24.2) as lmte-view tests and the release benchmarks below; the test suite also passes on Debian 13 (GTK 4.18) |
+| 1 | Window shell, open/save/Save As, atomic save, single instance, .desktop | Built and tested; CI runs on GitHub (Debian 13 and Arch) and locally (`ci/run-local.sh`) |
 | 2 | Formatted view core, links with security rules, Formatted/Syntax toggle | Built and tested (unit and GTK tests, Hyprland self-test runs); owner review pending |
 | 3 | Tables, task lists, callouts, frontmatter, formatting controls | Built and tested (unit and GTK tests, Hyprland self-test runs); owner review pending |
-| 4 | Session restore, settings and theme, fonts with fallback, performance pass | Built; Selawik and JetBrains Mono bundled 2026-12-18 ("Bundled fonts"). Performance pass 1 and pass 2 done 2026-12-18 ("Measurements, pass 2"): cold start (Vulkan 138 ms), a restored session's first frame (99 ms for ten tabs), typing frame p95, main-thread slices, formatting within 100 ms also while typing nonstop (p95 90-91 ms), mapping, caret moves, open and scroll met; idle RAM missed (79 MB VmRSS with Vulkan, 74 MB with Cairo, against the 60 MB aim); a 190 KB code block stalls about 210 ms per parse result while typing in it (highlighting); single multi-megabyte lines still slow (behind the 20,000-character question) |
-| 5 | Flatpak manifest, PKGBUILD | later |
+| 4 | Session restore, settings and theme, fonts with fallback, performance pass | Built; Selawik and JetBrains Mono bundled 2026-12-18 ("Bundled fonts"). Performance pass 1 and pass 2 done 2026-12-18 ("Measurements, pass 2"): cold start (Vulkan 138 ms), a restored session's first frame (99 ms for ten tabs), typing frame p95, main-thread slices, formatting within 100 ms also while typing nonstop (p95 90-91 ms), mapping, caret moves, open and scroll met; idle RAM missed (79 MB VmRSS with Vulkan, 74 MB with Cairo, against the 60 MB aim); large code blocks are highlighted in steps since pass 3; single multi-megabyte lines still slow (behind the 20,000-character question) |
+| 5 | Flatpak manifest, PKGBUILD | Written and built from the working tree; the checksum and the commit id are filled in after the v0.1.0 tag |
 
 ## Blocked or waiting on the owner
 
-- Debian 13 container check: podman and distrobox are installed (2026-12-18) and the image is built; the run is
-  next.
-- Public GitHub repository, first commit and push: approved 2026-12-18, after the Debian check and the install for
-  the owner's own testing.
-- Pass 3 (approved 2026-12-18): incremental highlighting for large code blocks; GTK animations off in LMTE.
+Nothing blocks v0.1.0. Open after it, each needing the owner's word or a real session:
+
+- The `glib-unix` crate, to save on `SIGTERM` and `SIGHUP` instead of relying on the 5 s drafts.
+- Re-aligning a large table in slices (about 0.2 s in one go for 200 rows of 10 columns).
+- A logout, shutdown, full disk and slow drive in a real session; tests use stand-ins.
+- Submitting to the AUR and Flathub.
 
 ## Measurements
 

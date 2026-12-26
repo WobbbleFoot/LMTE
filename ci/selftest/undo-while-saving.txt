@@ -1,0 +1,26 @@
+# Undo while the file is still being written: the file then holds newer text
+# than the tab shows, so the tab counts as modified and closing it asks.
+# (An 11 MB file keeps the writer busy long enough.)
+sh python3 -I -c 'open("@OUT@/big.md","w").write("line of text\n"*900000)'
+open @OUT@/big.md
+caret 0
+type A
+action win.save
+wait 40
+action win.undo
+wait 5000
+sh head -c 5 @OUT@/big.md | grep -q ^Aline
+tabs
+action win.close-tab
+respond Cancel
+expect-tabs 1
+# Undone back to what the file holds: saved again, so closing does not ask.
+action win.redo
+wait 500
+new-tab
+expect-tabs 2
+tab 0
+action win.close-tab
+wait 1500
+expect-tabs 1
+quit

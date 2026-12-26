@@ -577,6 +577,9 @@ async fn write(window: &Rc<Window>, tab: &Rc<Tab>, path: PathBuf, mode: SaveMode
     // Edits made while the file was written keep the tab modified.
     if tab.edits.get() == edits_at {
         tab.buffer().set_modified(false);
+    } else {
+        // Undoing back to what the file holds now, not to what it held before.
+        tab.view().note_saved_text(&text);
     }
     tab.refresh_title();
     if let Some(w) = tab.window.borrow().upgrade() {

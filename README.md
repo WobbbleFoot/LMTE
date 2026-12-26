@@ -326,7 +326,7 @@ restore); `FAKE_PORTAL=1 LMTE_ENV=LMTE_TEST_PORTAL=1` sends links to a stand-in 
 `ci/selftest/` has scripts for these (the status bar (`status-bar.txt`), the long-line question, session restore,
 lazily restored tabs (`lazy-restore-1.txt` to `-4.txt`), a restored tab that cannot be read and Save all
 (`unreadable-restore-1.txt` and `-2.txt`), a restored caret that stays in view, find and replace, keyboard focus,
-drafts that cannot be written, logout, the Flatpak theme, refused files, portal, menus, renderer pictures, and
+drafts that cannot be written, typing and undo during a save, logout, the Flatpak theme, refused files, portal, menus, renderer pictures, and
 `screenshots.txt`, which makes `docs/screenshots/`). The script exits 0 only when every step passed, 1 when one
 failed and 2 when LMTE could not run at all.
 `ci/render-compare.sh OUTDIR` renders the same documents with each renderer at 1, 1.25, 1.5 and 2x and reports
