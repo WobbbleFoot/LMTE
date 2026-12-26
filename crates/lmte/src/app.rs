@@ -877,6 +877,11 @@ impl Shell {
         let Some(p) = &self.persist else {
             return Ok(());
         };
+        // Ended before it showed anything (`--gapplication-service` that
+        // nobody calls): what the last LMTE left stays.
+        if !self.restored.get() {
+            return Ok(());
+        }
         for w in self.windows() {
             for t in w.tabs() {
                 t.cancel_timers();
@@ -1069,10 +1074,16 @@ impl Shell {
         };
         self.quitting.set(true);
         glib::spawn_future_local(async move {
-            let all = || shell().windows().iter().flat_map(|w| w.tabs()).collect();
+            let all =
+                || -> Vec<Rc<Tab>> { shell().windows().iter().flat_map(|w| w.tabs()).collect() };
             let ok = confirm_unsaved(&parent, all, failed.as_deref()).await;
             let s = shell();
             if ok {
+                // Everything was saved: the session that could not be
+                // written before may be now. (Discarded text is not kept.)
+                if failed.is_some() && all().iter().all(|t| !t.is_modified()) {
+                    s.save_for_logout();
+                }
                 s.finish_quit();
             } else {
                 s.quitting.set(false);

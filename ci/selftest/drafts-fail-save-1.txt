@@ -1,0 +1,12 @@
+# Part 1 of 2 (part 2 runs with KEEP_ENV=1 and the same OUTDIR): a file is
+# opened while the session cannot be written; quitting asks, writing works
+# again meanwhile, and Save all is chosen.
+sh printf 'text\n' > @OUT@/late.md
+wait 1000
+sh chmod 500 @OUT@/env/state/lmte-test @OUT@/env/state/lmte-test/drafts
+open @OUT@/late.md
+caret 0
+type my-
+action app.quit
+sh chmod 700 @OUT@/env/state/lmte-test @OUT@/env/state/lmte-test/drafts
+respond Save all

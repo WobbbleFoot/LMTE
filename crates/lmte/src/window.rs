@@ -82,10 +82,11 @@ enum Refresh {
     Status,
 }
 
-/// Before GTK's layout and redraw (HIGH_IDLE + 10 and + 20), so the status
-/// bar changes in the same frame as the text.
+/// An undo or redo of more edits than this starts the match count over.
 const MANY_EDITS: u64 = 100;
 
+/// Before GTK's layout and redraw (HIGH_IDLE + 10 and + 20), so the status
+/// bar changes in the same frame as the text.
 const STATUS_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
 
 fn menu_model() -> gio::Menu {
