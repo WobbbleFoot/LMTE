@@ -139,6 +139,13 @@ impl MarkdownView {
         imp::set_text(self, text)
     }
 
+    /// The file now holds `text`, though the buffer may have changed since: the
+    /// buffer is unmodified exactly when it holds `text`, now and after every
+    /// undo or redo. (`set_modified(false)` notes the buffer's own text by itself.)
+    pub fn note_saved_text(&self, text: &str) {
+        imp::note_saved_text(self, text)
+    }
+
     /// The raw buffer text.
     pub fn text(&self) -> String {
         imp::text(self)

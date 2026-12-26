@@ -248,12 +248,9 @@ fn pointer_cursor_only_with_ctrl_over_a_link_and_copy_link() {
         f.place(f.offset_of("link]") + 1);
         spin_now();
         let group = imp.actions.borrow().clone().expect("actions");
-        group.activate_action("copy-link", None);
-        let clip = f.view.clipboard();
-        let got = glib::MainContext::default()
-            .block_on(clip.read_text_future())
-            .expect("clipboard")
-            .map(|g| g.to_string());
+        let got = copy_and_read(&f.view.clipboard(), || {
+            group.activate_action("copy-link", None)
+        });
         assert_eq!(got.as_deref(), Some("https://example.com/c"));
     });
 }

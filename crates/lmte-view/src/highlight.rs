@@ -97,6 +97,16 @@ impl Default for Scratch {
     }
 }
 
+/// [`Scratch::cost`] after a block that took `took`: the first one counts
+/// whole, or the next ones are taken for a quarter of what they are.
+fn mean_cost(cost: f64, took: f64) -> f64 {
+    if cost == 0.0 {
+        took
+    } else {
+        cost * 0.75 + took * 0.25
+    }
+}
+
 /// What [`MarkdownView::highlight_block`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pass {
@@ -331,13 +341,17 @@ impl MarkdownView {
             // A few lines say little about the cost per character.
             if content.len() >= 512 {
                 let took = t.elapsed().as_secs_f64() * 1e6 / content.len() as f64;
-                sc.cost = sc.cost * 0.75 + took * 0.25;
+                sc.cost = mean_cost(sc.cost, took);
             }
         } else {
             // Unknown language: remember it so it is not retried every idle.
             self.clear_highlight(content);
         }
         let mut eng = self.eng.borrow_mut();
+        // The kept scratch does not know the colours just given: should the
+        // block be large again, it is built anew.
+        eng.hl_built
+            .take_if(|b| b.start <= content.end && b.end >= content.start);
         // A large block that lost its place keeps its entry until the stale
         // check: only that knows where its colours are.
         eng.hl_blocks.retain(|x| {
@@ -589,7 +603,13 @@ impl MarkdownView {
 
 #[cfg(test)]
 mod tests {
-    use super::hl_changes;
+    use super::{hl_changes, mean_cost};
+
+    #[test]
+    fn the_first_block_measured_sets_the_cost() {
+        assert_eq!(mean_cost(0.0, 1.2), 1.2);
+        assert_eq!(mean_cost(1.0, 2.0), 1.25);
+    }
 
     #[test]
     fn only_differing_stretches_change() {

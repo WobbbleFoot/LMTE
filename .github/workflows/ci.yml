@@ -22,6 +22,8 @@ env:
   GSK_RENDERER: cairo
   GTK_A11Y: none
   GDK_BACKEND: x11
+  # Every CI checkout has new file times, so incremental data is never reused.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   debian-trixie:
@@ -56,11 +58,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: debian-trixie-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          key: debian-trixie-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
       - name: Fetch dependencies
         run: cargo fetch --locked
       - name: ci/run-local.sh
         run: dbus-run-session -- xvfb-run -a ci/run-local.sh
+      # The cache is for dependencies. LMTE's own crates compile again anyway.
+      - name: Drop LMTE's own build output before the cache is saved
+        run: find target \( -name 'lmte*' -o -name 'liblmte*' -o -name incremental \) -prune -exec rm -rf {} +
 
   arch:
     name: Arch Linux (current GTK)
@@ -76,7 +81,9 @@ jobs:
             noto-fonts adwaita-icon-theme
       - uses: actions/checkout@v7
       - name: Versions
+        id: rust
         run: |
+          echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
           rustc --version
           cargo --version
           pkg-config --modversion gtk4 gtksourceview-5 pango glib-2.0
@@ -86,9 +93,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: arch-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
-          restore-keys: arch-${{ hashFiles('Cargo.lock') }}-
+          key: arch-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
       - name: Fetch dependencies
         run: cargo fetch --locked
       - name: ci/run-local.sh
         run: dbus-run-session -- xvfb-run -a ci/run-local.sh
+      # The cache is for dependencies. LMTE's own crates compile again anyway.
+      - name: Drop LMTE's own build output before the cache is saved
+        run: find target \( -name 'lmte*' -o -name 'liblmte*' -o -name incremental \) -prune -exec rm -rf {} +

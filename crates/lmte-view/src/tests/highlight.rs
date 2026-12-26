@@ -729,3 +729,43 @@ fn a_keystroke_in_a_large_block_reads_a_few_lines() {
         assert_eq!(unasked(), 0, "text was left to GtkSourceView's idle work");
     });
 }
+
+/// A large block that became small is painted without its scratch: when it
+/// grows again before another parse, the scratch does not know the colours it
+/// has by then.
+#[test]
+fn a_block_small_for_one_parse_gets_all_its_colours_back() {
+    gtk::test_synced(|| {
+        let _s = Steps::new(400, 0);
+        let (a, z) = (python(420), python(900));
+        let text = format!("```python\n{a}```\n\ntext\n\n```python\n{z}```\n");
+        let f = Fixture::new(&text);
+        f.wait_idle();
+        // The block changed last has the scratch: the first one.
+        let at = f.offset_of("def step_0");
+        insert(&f, at, "x");
+        f.wait_idle();
+        delete(&f, at, at + 1);
+        f.wait_idle();
+        let built = f.imp().eng.borrow().hl_built.clone().expect("built");
+        assert_eq!(built.start, at, "the scratch is the first block's");
+        let large = |f: &Fixture| {
+            let eng = f.imp().eng.borrow();
+            eng.hl_blocks.iter().filter(|h| h.large.is_some()).count()
+        };
+        assert_eq!(large(&f), 2);
+        // Whole lines, from the second of the block on.
+        let from = f.offset_of("    # a comment about 0");
+        let to = f.offset_of("    return 'text %d' % total\n\ndef step_1");
+        delete(&f, from, to);
+        insert(&f, from, "    \"\"\"\n");
+        f.wait_idle();
+        assert_eq!(large(&f), 1, "the first block is small now");
+        assert_as_at_once(&f, "small");
+        f.buf().undo();
+        f.buf().undo();
+        assert_eq!(f.text(), text);
+        f.wait_idle();
+        assert_as_at_once(&f, "large again");
+    });
+}

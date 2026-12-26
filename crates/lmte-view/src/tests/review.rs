@@ -248,7 +248,7 @@ fn limit_matches(s: &str, needle: &str, other: &str, keep: usize) -> String {
     out
 }
 
-fn replace_all(b: &sourceview5::Buffer, needle: &str, with: &str) -> u32 {
+pub(super) fn replace_all(b: &sourceview5::Buffer, needle: &str, with: &str) -> u32 {
     use sourceview5::prelude::*;
     let settings = sourceview5::SearchSettings::new();
     settings.set_search_text(Some(needle));
@@ -1591,5 +1591,44 @@ fn an_undone_deletion_gets_its_pads_back() {
         assert_eq!(f.text(), text);
         settle_pads(&f);
         assert_eq!(pads(&f), before);
+    });
+}
+
+/// What padding one large table takes: first, and again after an edit in it.
+#[test]
+#[ignore = "timing"]
+fn perf_one_large_table() {
+    gtk::test_synced(|| {
+        for (rows, cols) in [(200, 10), (1_900, 10), (6, 3_000)] {
+            let mut text = String::from("Text\n\n");
+            for r in 0..rows {
+                for c in 0..cols {
+                    let n = (r * 7 + c * 3) % 5;
+                    text.push_str(&format!("| {} ", "x".repeat(1 + n)));
+                }
+                text.push_str("|\n");
+                if r == 0 {
+                    text.push_str(&"|---".repeat(cols));
+                    text.push_str("|\n");
+                }
+            }
+            let f = Fixture::sized(&text, 1200, 700);
+            f.view.set_appearance(&crate::Appearance {
+                word_wrap: false,
+                ..Default::default()
+            });
+            settle_pads(&f);
+            println!("{rows} x {cols}: {} pads", pads(&f).len());
+            crate::prof::reset();
+            for off in [8, text.len() / 2] {
+                f.place(off);
+                f.wait_idle();
+                f.buf().insert_interactive_at_cursor("y", true);
+                let t = cpu_time();
+                settle_pads(&f);
+                println!("  a key at {off}, until settled: {:?} CPU", cpu_time() - t);
+            }
+            println!("{}", crate::prof::report());
+        }
     });
 }
