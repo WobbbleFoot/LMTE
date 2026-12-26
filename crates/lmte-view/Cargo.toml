@@ -13,6 +13,9 @@ workspace = true
 gtk4.workspace = true
 sourceview5.workspace = true
 glib.workspace = true
+# Not named in the code (it is used as gtk::gio): this gives `-p lmte-view` the
+# same gio features as the workspace, so the GTK bindings compile once.
+gio.workspace = true
 pango.workspace = true
 lmte-model.workspace = true
 lmte-md.workspace = true
