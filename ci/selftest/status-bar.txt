@@ -1,0 +1,23 @@
+# The status bar after edits, caret moves, Replace all and its undo, and a tab
+# switch: refreshed once before the next frame (`one-refresh`), and right then.
+new-tab
+one-refresh type to be\nor not to be
+status lncol="Ln 2, Col 13"
+status chars="18 characters"
+one-refresh caret 3
+status lncol="Ln 1, Col 4"
+one-refresh replace-all to into
+status chars="22 characters"
+action win.find-close
+one-refresh action win.undo
+status chars="18 characters"
+# An edit, then another tab before the refresh: the bar shows that tab.
+type x
+new-tab
+status chars="0 characters"
+type ab
+tab 1
+status chars="19 characters"
+tab 2
+status chars="2 characters"
+quit

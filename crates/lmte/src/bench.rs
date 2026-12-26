@@ -19,12 +19,20 @@
 //! - `frame`: from the keystroke to the end of the next painted frame (the
 //!   frame clock's `after-paint`);
 //! - `key`: the keystroke's own dispatch (GTK's insertion plus LMTE's
-//!   buffer handlers);
+//!   buffer handlers). Builds before 2026-12-22 also refreshed the status bar
+//!   in it: compare their `key` with `key_status`, never with `key`;
+//! - `status`: the status-bar refreshes queued by the keystroke, which run
+//!   after it and before the frame; `key_status`: `key` plus `status`;
 //! - `slice`: the longest dispatch of LMTE work (fixup, debounce, parse
-//!   result, tag slices, post work, timers) until the next keystroke;
+//!   result, tag slices, post work, timers, status bar) until the next
+//!   keystroke;
 //! - `fmt`: from the keystroke to the moment the tag work of a parse result
 //!   that includes it finished (the formatting shown then is that of a fresh
 //!   parse of a text that contains the keystroke).
+//!
+//! `LMTE_BENCH_OFFSETS=95000,1200` types at these character offsets of the
+//! decoded text (no BOM) instead, in any document; the places are then named
+//! `at-<offset>`.
 //!
 //! Then `LMTE_BENCH_SETTLE_KEYS` (20) single keystrokes per place, each
 //! after the view settled: `settle` is the time from the keystroke until the
@@ -37,7 +45,19 @@
 //! view is settled (Formatted view only; the main thread's CPU time up to each
 //! as well), the longest main-thread stall while that happens (a 5 ms
 //! heartbeat timer), the frame latency of jumping to the middle and the end,
-//! and the frame latency of typing 30 characters at 30 per second at the top.
+//! and the frame latency of typing 30 characters at 30 per second at the top
+//! (its `key` leaves out the status bar, as above).
+//!
+//! `LMTE_BENCH_REPLACE=<file>`: Replace All of "to" (4,945 matches in the 1 MB
+//! fixture) by "tu" in the find bar, then its undo, `LMTE_BENCH_ROUNDS` (3)
+//! times: how long each call holds the main thread (wall clock and CPU), and
+//! the time until the first frame and the settled view after it.
+//!
+//! `LMTE_BENCH_SHOW=<index>`: shows a restored session's tab, not shown yet,
+//! as a click on it does, one step at a time: `read` (its file or draft,
+//! decoded, and the long-line check), `build` (its view, `set_text` and what
+//! that starts), `activate` (the page and the status bar); then the first
+//! painted frame, the settled view and the longest stall.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -56,6 +76,10 @@ use crate::window::Window;
 
 pub const TYPING_ENV: &str = "LMTE_BENCH_TYPING";
 pub const OPEN_ENV: &str = "LMTE_BENCH_OPEN";
+pub const SHOW_ENV: &str = "LMTE_BENCH_SHOW";
+pub const REPLACE_ENV: &str = "LMTE_BENCH_REPLACE";
+const ROUNDS_ENV: &str = "LMTE_BENCH_ROUNDS";
+const OFFSETS_ENV: &str = "LMTE_BENCH_OFFSETS";
 const KEYS_ENV: &str = "LMTE_BENCH_KEYS";
 const SETTLE_KEYS_ENV: &str = "LMTE_BENCH_SETTLE_KEYS";
 /// Typing rate: one keystroke every 1/30 s on average.
@@ -74,13 +98,31 @@ thread_local! {
     /// Frames that drew something (the frame clock's `paint` phase ran).
     static PAINTED: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
     static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Time in queued status-bar refreshes since [`take_status`].
+    static STATUS: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Runs a queued status-bar refresh, timing it while a benchmark runs.
+pub fn status_refresh(f: impl FnOnce()) {
+    if !lmte_view::bench::enabled() {
+        return f();
+    }
+    let t = Instant::now();
+    f();
+    STATUS.with(|c| c.set(c.get() + t.elapsed()));
+}
+
+fn take_status() -> Duration {
+    STATUS.with(|c| c.replace(Duration::ZERO))
 }
 
 /// Starts a benchmark when one of the variables is set (once per process).
 pub fn maybe_start() {
     let typing = std::env::var_os(TYPING_ENV).map(PathBuf::from);
     let open = std::env::var_os(OPEN_ENV).map(PathBuf::from);
-    if typing.is_none() && open.is_none() {
+    let show = std::env::var(SHOW_ENV).ok();
+    let replace = std::env::var_os(REPLACE_ENV).map(PathBuf::from);
+    if typing.is_none() && open.is_none() && show.is_none() && replace.is_none() {
         return;
     }
     if STARTED.with(|s| s.replace(true)) {
@@ -96,10 +138,16 @@ pub fn maybe_start() {
         return;
     }
     glib::spawn_future_local(async move {
-        let code = match (typing, open) {
-            (Some(p), _) => typing_bench(p).await,
-            (None, Some(p)) => open_bench(p).await,
-            (None, None) => Ok(()),
+        let code = if let Some(p) = typing {
+            typing_bench(p).await
+        } else if let Some(p) = open {
+            open_bench(p).await
+        } else if let Some(p) = replace {
+            replace_bench(p).await
+        } else if let Some(i) = show {
+            show_bench(&i).await
+        } else {
+            Ok(())
         };
         if let Err(e) = &code {
             say(&format!("FAIL {e}"));
@@ -399,6 +447,36 @@ pub fn find_places(text: &str) -> Option<Places> {
     })
 }
 
+/// The places of `LMTE_BENCH_OFFSETS`: comma-separated character offsets into
+/// `text`, as (`at-<offset>`, offset) from the bottom up, each once. An
+/// offset GTK would move (past the end, inside a CR LF pair) is an error.
+fn parse_offsets(spec: &str, text: &str) -> Result<Vec<(String, usize)>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut offsets = Vec::new();
+    for word in spec.split(',') {
+        let word = word.trim();
+        let o: usize = word
+            .parse()
+            .map_err(|_| format!("{OFFSETS_ENV}: {word:?} is not a character offset"))?;
+        if o > chars.len() {
+            return Err(format!(
+                "{OFFSETS_ENV}: {o} is past the end ({} characters)",
+                chars.len()
+            ));
+        }
+        if o > 0 && chars[o - 1] == '\r' && chars.get(o) == Some(&'\n') {
+            return Err(format!("{OFFSETS_ENV}: {o} is inside a CR LF pair"));
+        }
+        offsets.push(o);
+    }
+    offsets.sort_unstable_by_key(|o| std::cmp::Reverse(*o));
+    offsets.dedup();
+    Ok(offsets
+        .into_iter()
+        .map(|o| (format!("at-{o}"), o))
+        .collect())
+}
+
 /// Seeded xorshift64* for the keystroke jitter.
 struct Jitter(u64);
 
@@ -433,6 +511,19 @@ struct Key {
     seq: u64,
     /// Longest LMTE dispatch until the next keystroke (or the end).
     slice: Option<(&'static str, Duration)>,
+    /// Queued status-bar refreshes until the next keystroke (or the end).
+    status: Duration,
+}
+
+impl Key {
+    /// Takes what LMTE did since this keystroke.
+    fn finish(&mut self) {
+        self.status = take_status();
+        self.slice = lmte_view::bench::take_longest();
+        if self.status > self.slice.map_or(Duration::ZERO, |(_, d)| d) {
+            self.slice = Some(("status bar", self.status));
+        }
+    }
 }
 
 async fn typing_bench(path: PathBuf) -> Result<(), String> {
@@ -458,20 +549,27 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
         tab.view().height()
     ));
     let text = tab.view().text();
-    let places = find_places(&text).ok_or("no paragraph, table or code block to type in")?;
     let keys = env_count(KEYS_ENV, 300);
     let settle_keys = env_count(SETTLE_KEYS_ENV, 20);
     let jitter = env_count(JITTER_ENV, 1) != 0;
     // Places in text order from the bottom up, so typing at one place does
     // not move the offsets of the places still to come.
-    let mut order = vec![
-        ("top", places.top),
-        ("middle", places.middle),
-        ("table", places.table),
-        ("code", places.code),
-    ];
-    order.sort_by_key(|(_, o)| std::cmp::Reverse(*o));
-    let mut all: [Vec<f64>; 5] = Default::default();
+    let order = match std::env::var(OFFSETS_ENV) {
+        Ok(spec) => parse_offsets(&spec, &text)?,
+        Err(std::env::VarError::NotPresent) => {
+            let p = find_places(&text).ok_or("no paragraph, table or code block to type in")?;
+            let mut order = vec![
+                ("top".to_string(), p.top),
+                ("middle".to_string(), p.middle),
+                ("table".to_string(), p.table),
+                ("code".to_string(), p.code),
+            ];
+            order.sort_by_key(|(_, o)| std::cmp::Reverse(*o));
+            order
+        }
+        Err(e) => return Err(format!("{OFFSETS_ENV}: {e}")),
+    };
+    let mut all: [Vec<f64>; 7] = Default::default();
     let mut slice_names: std::collections::BTreeMap<&'static str, usize> = Default::default();
     for (name, offset) in order {
         place(&tab, offset);
@@ -483,6 +581,7 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
             say(&format!("{name}: the view still animated after 15 s"));
         }
         lmte_view::bench::take_longest();
+        take_status();
         lmte_view::bench::take_formatted();
         lmte_view::bench::take_phase_report();
         let view_id = tab.view().view_id();
@@ -497,7 +596,7 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
             };
             sleep_until(start + KEY_INTERVAL * i as u32 + shift).await;
             if let Some(prev) = log.last_mut() {
-                prev.slice = lmte_view::bench::take_longest();
+                prev.finish();
             }
             let ch = &TEXT[i % TEXT.len()..][..1];
             let (t0, t1) = keystroke(&tab, ch);
@@ -506,12 +605,13 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
                 t1,
                 seq: tab.view().edit_seq(),
                 slice: None,
+                status: Duration::ZERO,
             });
         }
         let last = log.last().map(|k| k.t0).unwrap_or_else(Instant::now);
         let settled = wait_settled(&tab, Duration::from_secs(30)).await;
         if let Some(prev) = log.last_mut() {
-            prev.slice = lmte_view::bench::take_longest();
+            prev.finish();
         }
         wait_paint_after(last, Duration::from_secs(2)).await;
         let formatted: Vec<_> = lmte_view::bench::take_formatted()
@@ -520,6 +620,8 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
             .collect();
         let mut frame = Vec::new();
         let mut key = Vec::new();
+        let mut status = Vec::new();
+        let mut key_status = Vec::new();
         let mut slice = Vec::new();
         let mut fmt = Vec::new();
         let mut unformatted = 0;
@@ -528,6 +630,8 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
                 frame.push(ms(p - k.t0));
             }
             key.push(ms(k.t1 - k.t0));
+            status.push(ms(k.status));
+            key_status.push(ms(k.t1 - k.t0 + k.status));
             if let Some((n, d)) = k.slice {
                 slice.push(ms(d));
                 if d > Duration::from_millis(4) {
@@ -576,6 +680,8 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
             ));
         }
         say(&format!("  {}", stat_line("key_ms", &key)));
+        say(&format!("  {}", stat_line("status_ms", &status)));
+        say(&format!("  {}", stat_line("key_status_ms", &key_status)));
         say(&format!("  {}", stat_line("slice_ms", &slice)));
         say(&format!(
             "  {} unformatted={unformatted}",
@@ -585,7 +691,8 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
             "  burst_settle_ms={}",
             settled.map_or("never".into(), |s| format!("{:.1}", ms(s - last)))
         ));
-        for (dst, src) in all.iter_mut().zip([&frame, &key, &slice, &fmt]) {
+        let burst = [&frame, &key, &status, &key_status, &slice, &fmt];
+        for (dst, src) in all.iter_mut().zip(burst) {
             dst.extend_from_slice(src);
         }
         if std::env::var_os("LMTE_BENCH_PHASES").is_some() {
@@ -622,7 +729,7 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
                 let _ = write!(timeline, "settled@{:.1}", ms(done - t0));
             }
         }
-        all[4].extend_from_slice(&settle);
+        all[6].extend_from_slice(&settle);
         say(&format!("  {}", stat_line("settle_ms", &settle)));
         say(&format!(
             "  {}",
@@ -631,10 +738,16 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
         say(&format!("  last_settle_timeline {timeline}"));
     }
     say("typing place=all");
-    for (name, v) in ["frame_ms", "key_ms", "slice_ms", "fmt_ms", "settle_ms"]
-        .iter()
-        .zip(&all)
-    {
+    let names = [
+        "frame_ms",
+        "key_ms",
+        "status_ms",
+        "key_status_ms",
+        "slice_ms",
+        "fmt_ms",
+        "settle_ms",
+    ];
+    for (name, v) in names.iter().zip(&all) {
         say(&format!("  {}", stat_line(name, v)));
     }
     let mut names = String::new();
@@ -642,6 +755,123 @@ async fn typing_bench(path: PathBuf) -> Result<(), String> {
         let _ = write!(names, "{n}:{c} ");
     }
     say(&format!("  slices_over_4ms_by_kind {}", names.trim_end()));
+    Ok(())
+}
+
+/// CPU time this thread has used, in ms: on a loaded machine it says more
+/// than the wall clock. 0 when the kernel does not report it.
+fn thread_cpu_ms() -> f64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split(' ').next()?.parse::<f64>().ok())
+        .map_or(0.0, |ns| ns / 1e6)
+}
+
+async fn replace_bench(path: PathBuf) -> Result<(), String> {
+    let w = first_window().await?;
+    record_paints(&w)?;
+    let tab = open(&w, path).await?;
+    let limit = Duration::from_secs(60);
+    let settled = || async {
+        wait_settled(&tab, limit)
+            .await
+            .ok_or("the view never settled")
+    };
+    settled().await?;
+    w.open_replace("to", "tu");
+    let ctx = tab.existing_search_context().ok_or("no search context")?;
+    // GtkSourceView counts the matches in idles after every edit; a Replace
+    // All that starts before it has finished is a different measurement
+    // (`LMTE_BENCH_UNCOUNTED=1`).
+    let wait_count = std::env::var_os("LMTE_BENCH_UNCOUNTED").is_none();
+    let counted = || async {
+        let start = Instant::now();
+        while ctx.occurrences_count() < 0 {
+            if start.elapsed() > limit {
+                return Err("the matches were never counted");
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok(ms(start.elapsed()))
+    };
+    counted().await?;
+    let matches = ctx.occurrences_count();
+    let before = tab.view().text();
+    for round in 1..=env_count(ROUNDS_ENV, 3) {
+        for (name, undo) in [("replace", false), ("undo", true)] {
+            sleep(Duration::from_secs(1)).await;
+            settled().await?;
+            let count_ms = if wait_count { counted().await? } else { 0.0 };
+            let (t0, cpu0) = (Instant::now(), thread_cpu_ms());
+            if undo {
+                tab.buffer().undo();
+            } else {
+                w.replace_all();
+            }
+            let (t1, cpu1) = (Instant::now(), thread_cpu_ms());
+            let frame = wait_paint_after(t1, limit).await.ok_or("no frame")?;
+            let done = settled().await?;
+            say(&format!(
+                "{name} round={round} matches={matches} counted_after_ms={count_ms:.0} call_ms={:.1} call_cpu_ms={:.1} first_paint_ms={:.1} settled_ms={:.1}",
+                ms(t1 - t0),
+                cpu1 - cpu0,
+                ms(frame - t0),
+                ms(done - t0)
+            ));
+        }
+        if tab.view().text() != before {
+            return Err("the undo did not restore the text".into());
+        }
+    }
+    Ok(())
+}
+
+async fn show_bench(index: &str) -> Result<(), String> {
+    lmte_view::bench::set_enabled(true);
+    let w = first_window().await?;
+    record_paints(&w)?;
+    sleep(Duration::from_secs(2)).await;
+    let tab = index
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| w.tabs().get(i).cloned())
+        .filter(|t| t.is_pending())
+        .ok_or_else(|| format!("{SHOW_ENV}: tab {index:?} is not a restored tab not shown yet"))?;
+    let beats: Rc<RefCell<Vec<Instant>>> = Rc::default();
+    let b = beats.clone();
+    let heartbeat = glib::timeout_add_local(Duration::from_millis(5), move || {
+        b.borrow_mut().push(Instant::now());
+        glib::ControlFlow::Continue
+    });
+    sleep(Duration::from_millis(50)).await;
+    let (t0, cpu0) = (Instant::now(), thread_cpu_ms());
+    tab.prepare_shown();
+    let (read, cpu1) = (Instant::now(), thread_cpu_ms());
+    tab.view();
+    let built = Instant::now();
+    w.activate_tab(&tab);
+    let active = Instant::now();
+    let first = wait_paint_after(active, Duration::from_secs(30))
+        .await
+        .ok_or("no frame after showing the tab")?;
+    let settled = if tab.view().mode() == lmte_view::ViewMode::Formatted {
+        wait_settled(&tab, Duration::from_secs(60)).await
+    } else {
+        None
+    };
+    sleep(Duration::from_secs(2)).await;
+    heartbeat.remove();
+    say(&format!(
+        "show tab={index} chars={} read_ms={:.2} read_cpu_ms={:.2} build_ms={:.1} activate_ms={:.1} first_paint_ms={:.1} settled_ms={} longest_stall_ms={:.1}",
+        tab.view().buffer().char_count(),
+        ms(read - t0),
+        cpu1 - cpu0,
+        ms(built - read),
+        ms(active - built),
+        ms(first - t0),
+        settled.map_or("-".into(), |s| format!("{:.1}", ms(s - t0))),
+        ms(longest_gap(&beats.borrow(), t0)),
+    ));
     Ok(())
 }
 
@@ -933,6 +1163,32 @@ mod tests {
         let mut a = Jitter::new(3);
         let mut b = Jitter::new(3);
         assert_eq!(a.below(KEY_JITTER), b.below(KEY_JITTER), "seeded");
+    }
+
+    #[test]
+    fn explicit_offsets_go_bottom_up_without_duplicates() {
+        let got = parse_offsets(" 2, 9,2 ,0", "0123456789").unwrap();
+        let want = [("at-9", 9), ("at-2", 2), ("at-0", 0)].map(|(n, o)| (n.to_string(), o));
+        assert_eq!(got, want);
+        // The end of the text is a place.
+        assert_eq!(parse_offsets("10", "0123456789").unwrap()[0].1, 10);
+    }
+
+    #[test]
+    fn explicit_offsets_count_characters() {
+        assert_eq!(parse_offsets("3", "éüñ").unwrap()[0].1, 3);
+        assert!(parse_offsets("4", "éüñ").is_err(), "6 bytes, 3 characters");
+    }
+
+    #[test]
+    fn bad_offsets_are_refused() {
+        for spec in ["", " ", ",", "1,,2", "x", "-1", "1.5", "11"] {
+            assert!(parse_offsets(spec, "0123456789").is_err(), "{spec:?}");
+        }
+        // Not between a CR and its LF; before and after it is fine.
+        assert!(parse_offsets("2", "a\r\nb").is_err());
+        assert!(parse_offsets("1,3", "a\r\nb").is_ok());
+        assert!(parse_offsets("2", "a\rb").is_ok());
     }
 
     #[test]

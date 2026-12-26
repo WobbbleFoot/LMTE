@@ -39,7 +39,10 @@
 //! | `window <index>` | act on that window from now on (it is not focused) |
 //! | `tabstrip [left\|right]` | press a tab-strip arrow, then report the strip (tabs, active tab in view, arrows, scroll) |
 //! | `toplevels` | list the shown windows (by title) and alerts and dialogs (with their texts) |
-//! | `status`, `mode`, `text-to <path>`, `expect-text <path>`, `expect-contains <text>` | report and check |
+//! | `replace-all <find> <with>` | Replace all in the find bar (single words) |
+//! | `status [text]` | what the status bar shows, just before the next frame; fails when `text` is not in it |
+//! | `one-refresh <command>` | run an edit (`type`, `caret`, `replace-all`, `action`); fails unless the status bar is refreshed exactly once for it, before the next frame is laid out |
+//! | `mode`, `text-to <path>`, `expect-text <path>`, `expect-contains <text>` | report and check |
 //! | `wait <ms>`, `idle`, `mark <label>` (alias `screenshot-marker`), `quit` | timing |
 //! | `png <path>` | render the window offscreen into a PNG at the monitor's scale (works on any GDK backend, broadway included) |
 //! | `respond <label>` | click the button with that label in the shown alert or dialog |
@@ -362,6 +365,43 @@ fn activate(widget: &impl IsA<gtk::Widget>, name: &str, param: Option<&glib::Var
     ok()
 }
 
+/// Runs an edit and looks at the status bar when the next frame is laid out.
+async fn one_refresh(cmd: &str, rest: &str) -> Step {
+    let w = window()?;
+    // No refresh and no frame of an earlier step is left.
+    settle().await?;
+    sleep(100).await;
+    let clock = w.win.frame_clock().ok_or("no frame clock")?;
+    let seen = Rc::new(Cell::new(None));
+    let (s, weak) = (seen.clone(), Rc::downgrade(&w));
+    let before = w.status_refreshes();
+    let handler = clock.connect_layout(move |_| {
+        if let (None, Some(w)) = (s.get(), weak.upgrade()) {
+            s.set(Some((w.status_refreshes() - before, w.status_is_queued())));
+        }
+    });
+    // The edits this takes finish without waiting, so nothing else of the
+    // main loop runs before the sleep below.
+    let result = Box::pin(step(cmd, rest)).await;
+    w.win.queue_draw();
+    // The frame is due by the time the main loop goes on: a refresh that does
+    // not come before GTK's frames would miss it.
+    std::thread::sleep(Duration::from_millis(50));
+    let start = Instant::now();
+    while seen.get().is_none() && start.elapsed() < Duration::from_secs(5) {
+        sleep(1).await;
+    }
+    clock.disconnect(handler);
+    result?;
+    match seen.get() {
+        Some((1, false)) => ok(),
+        Some((n, queued)) => Err(format!(
+            "{n} refreshes before the frame, one still queued: {queued}"
+        )),
+        None => Err("no frame within 5 s".into()),
+    }
+}
+
 async fn step(cmd: &str, rest: &str) -> Step {
     match cmd {
         "wait" => {
@@ -591,9 +631,31 @@ async fn step(cmd: &str, rest: &str) -> Step {
             save_png(w.win.upcast_ref(), rest)?;
             ok_with(format!("wrote {rest}"))
         }
+        "replace-all" => {
+            let (find, with) = rest.split_once(' ').ok_or("two words are needed")?;
+            let w = window()?;
+            w.open_replace(find, with);
+            w.replace_all();
+            ok()
+        }
+        "one-refresh" => {
+            let (cmd, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+            if !matches!(cmd, "type" | "caret" | "replace-all" | "action") {
+                return Err(format!("not an edit: {cmd:?}"));
+            }
+            one_refresh(cmd, rest).await
+        }
         "status" => {
             let w = window()?;
-            ok_with(w.automation_status())
+            // Edits refresh the status bar just before the next frame.
+            while w.status_is_queued() {
+                sleep(1).await;
+            }
+            let shown = w.automation_status();
+            if !shown.contains(rest) {
+                return Err(format!("no {rest:?} in: {shown}"));
+            }
+            ok_with(shown)
         }
         "caret-visible" => {
             // The caret's line is drawn inside the visible part of the view
