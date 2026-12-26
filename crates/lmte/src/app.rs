@@ -74,8 +74,10 @@ fn draft_max_interval(chars: i32) -> Duration {
 
 /// Opens the session folder for this process alone. Two LMTEs would write
 /// one session file and delete each other's drafts; D-Bus keeps LMTE to one
-/// process, but there may be no session bus.
-fn open_store(state_dir: &Path) -> std::io::Result<(SessionStore, std::fs::File)> {
+/// process, but there may be no session bus. Where no lock can be had (a full
+/// or read-only disk, a file system without locks) the session still opens:
+/// its drafts must come back.
+fn open_store(state_dir: &Path) -> std::io::Result<(SessionStore, Option<std::fs::File>)> {
     use std::os::unix::fs::OpenOptionsExt;
     let store = SessionStore::open(state_dir)?;
     let lock = std::fs::File::options()
@@ -83,14 +85,14 @@ fn open_store(state_dir: &Path) -> std::io::Result<(SessionStore, std::fs::File)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(state_dir.join("lock"))?;
-    match lock.try_lock() {
-        Err(std::fs::TryLockError::WouldBlock) => {
-            Err(std::io::Error::other("another LMTE is using it"))
-        }
-        // (A file system without locks: as before.)
-        Ok(()) | Err(std::fs::TryLockError::Error(_)) => Ok((store, lock)),
+        .open(state_dir.join("lock"))
+        .ok();
+    if let Some(l) = &lock
+        && matches!(l.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    {
+        return Err(std::io::Error::other("another LMTE is using it"));
     }
+    Ok((store, lock))
 }
 
 fn is_test_instance() -> bool {
@@ -237,7 +239,7 @@ impl Shell {
             Ok((persist, lock))
         });
         let (persist, lock) = match opened {
-            Ok((p, l)) => (Some(p), Some(l)),
+            Ok((p, l)) => (Some(p), l),
             Err(e) => {
                 eprintln!("lmte: cannot use the session folder, so tabs are not restored: {e}");
                 (None, None)
@@ -1187,8 +1189,13 @@ mod tests {
         let (_store, lock) = open_store(tmp.path()).unwrap();
         let e = open_store(tmp.path()).expect_err("in use");
         assert!(e.to_string().contains("another LMTE"), "{e}");
+        assert!(lock.is_some());
         drop(lock);
         open_store(tmp.path()).unwrap();
+        // No lock file can be made: the session opens all the same.
+        std::fs::remove_file(tmp.path().join("lock")).unwrap();
+        std::fs::create_dir(tmp.path().join("lock")).unwrap();
+        assert!(open_store(tmp.path()).unwrap().1.is_none());
     }
 
     /// What `lmte ARG…` opens, the way [`handle_command_line`] checks it.

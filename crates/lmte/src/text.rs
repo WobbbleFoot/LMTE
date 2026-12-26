@@ -373,6 +373,7 @@ pub const REPLACES_DETAIL: &str = "Another program has changed this file: it now
 
 /// Why the window warns that drafts are not being written.
 pub fn drafts_failing(why: &str) -> String {
+    let why = why.trim_end_matches('.');
     format!("LMTE cannot keep unsaved text for the next start: {why}. Save your files.")
 }
 
