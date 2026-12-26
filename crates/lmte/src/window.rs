@@ -746,7 +746,7 @@ impl Window {
         let (w, t) = (Rc::downgrade(self), Rc::downgrade(tab));
         tab.view().connect_mode_changed(move |_| {
             if let (Some(this), Some(tab)) = (w.upgrade(), t.upgrade()) {
-                tab.refresh_forced_notice();
+                tab.mode_changed();
                 if this.is_active(&tab) {
                     this.update_status();
                     this.update_actions();

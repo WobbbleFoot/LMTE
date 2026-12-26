@@ -1,0 +1,9 @@
+# Session restore (set up as for restore-caret.txt) with a view change while
+# GTK still lays out the lines above the restored caret, as when a slow parse
+# forces Syntax view: the caret is still in view afterwards.
+wait 150
+toggle-view
+wait 4000
+idle
+caret-visible
+quit

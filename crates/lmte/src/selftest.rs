@@ -502,6 +502,10 @@ async fn step(cmd: &str, rest: &str) -> Step {
                 automation::tag_details(t.view(), p).join(" ")
             ))
         }
+        "scroll" if tab()?.1.following_caret() => {
+            tab()?.1.user_scrolls();
+            Box::pin(step(cmd, rest)).await
+        }
         "scroll" if rest == "top" => {
             // The very top, top margin included (a scroll to offset 0 puts
             // the first line's top at the window's edge).

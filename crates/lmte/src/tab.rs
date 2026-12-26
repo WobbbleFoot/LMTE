@@ -66,21 +66,30 @@ pub enum Follow {
     Stop,
 }
 
-/// One frame of [`follow_caret`]: `caret_moved` (the caret is no longer
-/// where it was restored), `top_changed` (the first visible line differs
-/// from the last frame's), `scrolled` (LMTE scrolled in the last frame, so
-/// the top line was expected to change), `visible` (the caret's line is in
-/// view). GTK keeps the first visible line still while it measures the
-/// lines above it, so a top line that changed without a scroll of LMTE's is
-/// the user's doing.
-pub fn follow_step(caret_moved: bool, top_changed: bool, scrolled: bool, visible: bool) -> Follow {
-    if caret_moved || (top_changed && !scrolled) {
+/// One frame of [`follow_caret`]: `acted` (the caret is no longer where it
+/// was restored, or the user scrolled), `visible` (the caret's line is in
+/// view). That the first visible line changed says nothing: GTK keeps it
+/// still while it measures the lines above it, but not when a view change or
+/// a late parse result changes the lines' heights once more.
+pub fn follow_step(acted: bool, visible: bool) -> Follow {
+    if acted {
         Follow::Stop
     } else if visible {
         Follow::Keep
     } else {
         Follow::Scroll
     }
+}
+
+/// Whether [`follow_caret`] is at work, shared with the tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Following {
+    /// No (not started, finished, or the user scrolled).
+    #[default]
+    No,
+    Yes,
+    /// Yes, and the view mode has changed: every line is laid out anew.
+    Relayout,
 }
 
 /// Keeps a restored caret in view while GtkTextView lays out the lines
@@ -94,44 +103,73 @@ pub fn follow_step(caret_moved: bool, top_changed: bool, scrolled: bool, visible
 ///
 /// `veil`, made transparent by [`Tab::set_caret`], is drawn again in the
 /// first frame that shows the caret's line (or when following stops).
-fn follow_caret(view: &gtk::TextView, veil: Option<gtk::ScrolledWindow>) {
+fn follow_caret(
+    view: &gtk::TextView,
+    veil: Option<gtk::ScrolledWindow>,
+    following: Rc<Cell<Following>>,
+) {
     /// Safety cap: a layout that never completes stops being followed.
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
     let buf = view.buffer();
     let caret = buf.iter_at_mark(&buf.get_insert()).offset();
     let started = std::time::Instant::now();
-    let top: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
-    let scrolled = Rc::new(Cell::new(false));
+    following.set(Following::Yes);
+    // The user's wheel, touchpad, scrollbar and keys: anything pressed in
+    // the scrolled window.
+    let input = gtk::EventControllerLegacy::new();
+    input.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let f = following.clone();
+    input.connect_event(move |_, event| {
+        if matches!(
+            event.event_type(),
+            gdk::EventType::Scroll
+                | gdk::EventType::ButtonPress
+                | gdk::EventType::TouchBegin
+                | gdk::EventType::KeyPress
+        ) {
+            f.set(Following::No);
+        }
+        glib::Propagation::Proceed
+    });
+    let scroller = view.ancestor(gtk::ScrolledWindow::static_type());
+    if let Some(s) = &scroller {
+        s.add_controller(input.clone());
+    }
     // Set by a default-idle source, which runs only once GTK's line
     // validation (HIGH_IDLE + 25) has finished. Added at the first frame:
     // a tab that is not shown yet has no validation running.
-    let laid_out: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+    let laid_out: RefCell<Rc<Cell<Option<bool>>>> = RefCell::default();
     let veil = RefCell::new(veil);
     let unveil = move || {
         if let Some(s) = veil.borrow_mut().take() {
             s.set_opacity(1.0);
         }
     };
+    let finish = move |f: &Cell<Following>| {
+        f.set(Following::No);
+        if let Some(s) = &scroller {
+            s.remove_controller(&input);
+        }
+    };
     view.add_tick_callback(move |v, _| {
         let buf = v.buffer();
         let at = buf.iter_at_mark(&buf.get_insert());
-        let vis = v.visible_rect();
-        let line = v.line_at_y(vis.y()).0.line();
+        if following.get() == Following::Relayout {
+            following.set(Following::Yes);
+            laid_out.replace(Rc::default());
+        }
+        let laid_out = laid_out.borrow();
         let done = laid_out.get() == Some(true);
-        let step = follow_step(
-            at.offset() != caret || started.elapsed() > LIMIT,
-            top.get().is_some_and(|t| t != line),
-            scrolled.replace(false),
-            caret_visible(v),
-        );
-        top.set(Some(line));
+        let acted =
+            following.get() == Following::No || at.offset() != caret || started.elapsed() > LIMIT;
         if laid_out.get().is_none() {
             let flag = laid_out.clone();
             laid_out.set(Some(false));
             glib::idle_add_local_once(move || flag.set(Some(true)));
         }
-        match step {
+        match follow_step(acted, caret_visible(v)) {
             Follow::Stop => {
+                finish(&following);
                 unveil();
                 crate::trace::event("caret-follow-stop");
                 return glib::ControlFlow::Break;
@@ -141,12 +179,12 @@ fn follow_caret(view: &gtk::TextView, veil: Option<gtk::ScrolledWindow>) {
                 // scroll_to_mark waits for the next allocation and then
                 // animates, and the layout moves on meanwhile.
                 scroll_now(v, &at, 0.3);
-                scrolled.set(true);
                 if caret_visible(v) {
                     unveil();
                 }
             }
             Follow::Keep if done => {
+                finish(&following);
                 unveil();
                 crate::trace::event("caret-shown");
                 return glib::ControlFlow::Break;
@@ -245,6 +283,14 @@ pub struct Tab {
     pub encoding: Cell<Encoding>,
     pub line_endings: Cell<LineEndings>,
     pub read_only: Cell<Option<ReadOnlyReason>>,
+    /// The text is a draft over a file that now holds bytes LMTE cannot
+    /// write back: saving asks before it replaces them.
+    pub replaces: Cell<Option<ReadOnlyReason>>,
+    /// The text is a draft whose file could not be read: its encoding is
+    /// looked up before the first save.
+    pub file_unread: Cell<bool>,
+    /// See [`follow_caret`].
+    following: Rc<Cell<Following>>,
     /// Zoom in percent.
     pub zoom: Cell<u32>,
     /// A draft file for this tab exists (or is queued).
@@ -380,6 +426,9 @@ impl Tab {
             encoding: Cell::new(Encoding::Utf8),
             line_endings: Cell::new(lmte_file::line_endings("")),
             read_only: Cell::new(None),
+            replaces: Cell::new(None),
+            file_unread: Cell::new(false),
+            following: Rc::default(),
             zoom: Cell::new(text::ZOOM_DEFAULT),
             draft_written: Cell::new(false),
             edits: Cell::new(0),
@@ -667,6 +716,7 @@ impl Tab {
         if let Some(s) = &veil {
             s.set_opacity(0.0);
         }
+        let following = self.following.clone();
         // Scroll once the view has a size, right after the redraw and before
         // GtkTextView's background line validation: at the default idle
         // priority the scroll waited until every line of a large restored
@@ -675,8 +725,29 @@ impl Tab {
             let buf = view.source_buffer();
             view.scroll_to_mark(&buf.get_insert(), 0.0, true, 0.0, 0.3);
             crate::trace::event("caret-scroll");
-            follow_caret(view.upcast_ref::<gtk::TextView>(), veil);
+            follow_caret(view.upcast_ref::<gtk::TextView>(), veil, following);
         });
+    }
+
+    /// The view switched between Formatted, Syntax and Plain: a restored
+    /// caret still being followed stays in view through the new layout.
+    pub fn mode_changed(&self) {
+        if self.following.get() == Following::Yes {
+            self.following.set(Following::Relayout);
+        }
+        self.refresh_forced_notice();
+    }
+
+    /// Self-test: a restored caret is still being kept in view.
+    #[cfg(debug_assertions)]
+    pub fn following_caret(&self) -> bool {
+        self.following.get() != Following::No
+    }
+
+    /// Self-test: the user scrolls (what an input event does).
+    #[cfg(debug_assertions)]
+    pub fn user_scrolls(&self) {
+        self.following.set(Following::No);
     }
 
     /// Sets the path (Save As, open) and everything derived from it.
@@ -1015,18 +1086,11 @@ mod tests {
     /// measures, so only the user moves it).
     #[test]
     fn the_restored_caret_is_followed_until_the_user_acts() {
-        // (caret moved, top line changed, LMTE scrolled last frame, caret visible)
-        assert_eq!(follow_step(false, false, false, false), Follow::Scroll);
-        assert_eq!(follow_step(false, false, false, true), Follow::Keep);
-        // LMTE's own scroll moved the top line.
-        assert_eq!(follow_step(false, true, true, false), Follow::Scroll);
-        assert_eq!(follow_step(false, true, true, true), Follow::Keep);
-        // The user typed or clicked.
-        assert_eq!(follow_step(true, false, false, false), Follow::Stop);
-        assert_eq!(follow_step(true, true, true, true), Follow::Stop);
-        // The user scrolled.
-        assert_eq!(follow_step(false, true, false, false), Follow::Stop);
-        assert_eq!(follow_step(false, true, false, true), Follow::Stop);
+        // (caret moved or the user scrolled, caret visible)
+        assert_eq!(follow_step(false, false), Follow::Scroll);
+        assert_eq!(follow_step(false, true), Follow::Keep);
+        assert_eq!(follow_step(true, false), Follow::Stop);
+        assert_eq!(follow_step(true, true), Follow::Stop);
     }
 
     /// The restored caret's scroll must not wait for GtkTextView's
