@@ -950,14 +950,83 @@ fn link_edge_cases() {
     );
 }
 
-/// Only a YAML block at offset 0 is frontmatter; a later `---` block stays literal text.
+/// Only a YAML block at offset 0 is frontmatter. A later `---` directly above
+/// text is a rule, and what follows it is formatted.
 #[test]
-fn metadata_block_after_start_is_literal() {
+fn rule_directly_above_text_is_a_rule() {
     golden(
-        "p\n\n---\nk: v\n---\n",
-        r#"
+        "p\n\n---\n## H\n- **b**\n\n```\nc\n```\n---\n",
+        r###"
+        Transparent 3..6 g0 "---"
+        HorizontalRule 3..7 "---\n"
+        Hidden 7..10 g1 "## "
+        Heading(2) 7..12 "## H\n"
+        Transparent 12..13 g2 "-"
+        ListItem(1) 12..20 "- **b**\n"
+        Hidden 14..16 g3 "**"
+        Strong 16..17 "b"
+        Hidden 17..19 g3 "**"
+        Hidden 21..25 g4 "```\n"
+        CodeBlock 25..27 "c\n"
+        Hidden 27..31 g4 "```\n"
+        Transparent 31..34 g5 "---"
+        HorizontalRule 31..35 "---\n"
+        group g0 3..6
+        group g1 7..11
+        group g2 12..19
+        group g3 14..19
+        group g4 21..30
+        group g5 31..34
+        deco Rule 3..7
+        deco Bullet(1) 12..13
+        deco Rule 31..35
+        code 25..27 -
         block 0..2
-        block 3..16
+        block 3..7
+        block 7..12
+        block 12..20
+        block 21..31
+        block 31..35
+        "###,
+    );
+}
+
+/// The same between frontmatter and a reference definition: offsets count
+/// from the start of the file.
+#[test]
+fn rules_after_frontmatter() {
+    golden(
+        "---\na: 1\n---\n---\n[ü][r]\n\n---\n[r]: /u\n---\n",
+        r#"
+        Hidden 0..4 g0 "---\n"
+        Frontmatter 4..9 "a: 1\n"
+        Hidden 9..13 g0 "---\n"
+        Transparent 13..16 g1 "---"
+        HorizontalRule 13..17 "---\n"
+        Hidden 17..18 g2 "["
+        Link 18..19 "ü"
+        Hidden 19..23 g2 "][r]"
+        Transparent 25..28 g3 "---"
+        HorizontalRule 25..29 "---\n"
+        Muted 29..36 "[r]: /u"
+        Transparent 37..40 g4 "---"
+        HorizontalRule 37..41 "---\n"
+        group g0 0..12
+        group g1 13..16
+        group g2 17..23
+        group g3 25..28
+        group g4 37..40
+        deco Rule 13..17
+        deco Rule 25..29
+        deco Rule 37..41
+        link Reference text 18..19 full 17..23 "/u"
+        frontmatter 0..13
+        block 0..13
+        block 13..17
+        block 17..24
+        block 25..29
+        block 29..37
+        block 37..41
         "#,
     );
 }

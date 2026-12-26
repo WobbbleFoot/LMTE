@@ -3,7 +3,7 @@
 use crate::doc::{ContKind, Doc, LeafKind, LineKind, Prefix, parse_atx, skip_ws};
 use crate::text::{Bias, CharIndex, Edits, is_blank};
 use crate::{EditResult, ListKind, Selection};
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -14,8 +14,7 @@ fn sel_bytes(text: &str, idx: &CharIndex, sel: Selection) -> (usize, usize) {
 
 /// Byte offsets where an ATX heading of each level starts in `text`.
 fn atx_starts(text: &str) -> Vec<(usize, u8)> {
-    let mut v: Vec<(usize, u8)> = Parser::new_ext(text, crate::doc::options())
-        .into_offset_iter()
+    let mut v: Vec<(usize, u8)> = crate::doc::events(text)
         .filter_map(|(ev, r)| match ev {
             Event::Start(Tag::Heading { level, .. }) => Some((r.start, level as u8)),
             _ => None,

@@ -116,7 +116,6 @@ pub fn options() -> Options {
     o.insert(Options::ENABLE_STRIKETHROUGH);
     o.insert(Options::ENABLE_TASKLISTS);
     o.insert(Options::ENABLE_GFM);
-    o.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     o
 }
 

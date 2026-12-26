@@ -228,3 +228,23 @@ fn headings_are_real_headings() {
         assert_eq!(back, text);
     }
 }
+
+/// Text between two `---` rules is Markdown; only a block at the start of the
+/// document is frontmatter.
+#[test]
+fn text_between_rules_can_change_but_frontmatter_cannot() {
+    assert_eq!(
+        h(2, "p\n\n---\nfo‸o\n\n---\n"),
+        "p\n\n---\n## fo‸o\n\n---\n"
+    );
+    assert_eq!(
+        h(0, "p\n\n---\n## H‸\nx\n\n---\n"),
+        "p\n\n---\nH‸\nx\n\n---\n"
+    );
+    unchanged(1, "---\nk: ‸v\n---\n# H\n");
+    unchanged(1, "---\nk: ‸v\n---");
+    assert_eq!(
+        h(1, "---\nk: v\n---\n---\nü‸\n\n---\n"),
+        "---\nk: v\n---\n---\n# ü‸\n\n---\n"
+    );
+}

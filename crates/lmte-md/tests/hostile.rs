@@ -395,3 +395,17 @@ fn hostile_results_are_identical_across_runs() {
     assert!(d.depth_capped);
     assert!(d.tables[0].oversized);
 }
+
+/// Rules that look like the start of a YAML block but never close one: with
+/// pulldown-cmark's metadata blocks each scanned to the end of the file.
+#[test]
+fn many_unclosed_metadata_fences() {
+    timed(
+        "1 MB of `---<tab>` lines",
+        &"---\t\n# x\n".repeat(1_000_000 / 9),
+    );
+    timed(
+        "the same after a `---` opening",
+        &format!("---\n{}", "k: v\n---\t\n".repeat(100_000)),
+    );
+}
