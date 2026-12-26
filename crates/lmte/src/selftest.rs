@@ -47,6 +47,7 @@
 //! | `match-count <text>` | fails unless the find bar's counter shows this (waits up to 5 s) |
 //! | `expect-tabs <n>` | fails unless the window has n tabs |
 //! | `expect-notice <text>` | fails unless a shown notice bar contains the text (`none`: no notice may be shown) |
+//! | `exit-app` | end the application as a session manager does, without File > Exit |
 //! | `sh <command>` | run a shell command and wait for it (to break files on purpose) |
 //! | `tabs` | list the window's tabs: title (`*` active), whether its text is loaded, modified, draft |
 //! | `drop <uri-list>` | what dropping that `text/uri-list` does (`\r\n` escapes) |
@@ -429,6 +430,10 @@ async fn step(cmd: &str, rest: &str) -> Step {
         }
         "mark" | "screenshot-marker" => mark(rest).await,
         "quit" => Ok(Flow::Quit),
+        "exit-app" => {
+            shell().app.quit();
+            ok()
+        }
         "open" => open(rest, true).await,
         "open-nowait" => open(rest, false).await,
         "open-start" => {

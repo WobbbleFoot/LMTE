@@ -90,13 +90,33 @@ if [ -n "${FAKE_PORTAL:-}" ]; then
         sleep 0.05
     done
 fi
+if [ -n "${FAKE_SESSION:-}" ]; then
+    python3 -I "$ROOT/ci/fake-session.py" "$OUT/session-commands" "$OUT/session.log" \\
+        "$OUT/env/state/lmte" &
+    fakesession=\$!
+    for _ in \$(seq 100); do
+        gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \\
+            --method org.freedesktop.DBus.NameHasOwner org.freedesktop.portal.Desktop 2>/dev/null |
+            grep -q true && break
+        sleep 0.05
+    done
+    export DBUS_SYSTEM_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS
+fi
 . "$OUT/env/env.sh"
 ${RENDERER:+export GSK_RENDERER=$RENDERER}
 mapfile -d '' args < "$OUT/args.txt"
-WAYLAND_DISPLAY=$NAME GDK_BACKEND=wayland LMTE_TEST_INSTANCE=1 GTK_A11Y=none \\
+# GTK watches the session only for the normal, single instance; its
+# bus, home and state folder are the private ones here.
+if [ -n "${FAKE_SESSION:-}" ]; then
+    export GDK_DEBUG=portals # GTK asks the portal, as it does inside Flatpak
+else
+    export LMTE_TEST_INSTANCE=1
+fi
+WAYLAND_DISPLAY=$NAME GDK_BACKEND=wayland GTK_A11Y=none \\
     LMTE_SELFTEST="$OUT/script.txt" ${LMTE_ENV:-} timeout $TIMEOUT "$BIN" "\${args[@]}" > "$OUT/out.log" 2>&1
 echo \$? > "$OUT/status.txt"
 [ -n "\${portal:-}" ] && kill "\$portal" 2>/dev/null
+[ -n "\${fakesession:-}" ] && kill "\$fakesession" 2>/dev/null
 hl_mutter_stop
 EOS
 chmod +x "$OUT/session.sh"
