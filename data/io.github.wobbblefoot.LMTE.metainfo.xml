@@ -31,8 +31,9 @@
     </ul>
   </description>
 
-  <!-- The planned repository; it does not exist until the owner creates it. -->
-  <url type="homepage">https://github.com/wobbblefoot/LMTE</url>
+  <url type="homepage">https://github.com/WobbbleFoot/LMTE</url>
+  <url type="bugtracker">https://github.com/WobbbleFoot/LMTE/issues</url>
+  <url type="vcs-browser">https://github.com/WobbbleFoot/LMTE</url>
 
   <launchable type="desktop-id">io.github.wobbblefoot.LMTE.desktop</launchable>
 
@@ -64,10 +65,29 @@
 
   <content_rating type="oars-1.1"/>
 
+  <screenshots>
+    <screenshot type="default">
+      <caption>A plan in Formatted view</caption>
+      <image type="source" width="1268" height="797">https://raw.githubusercontent.com/WobbbleFoot/LMTE/v0.1.0/docs/screenshots/light-formatted.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Task lists and callouts in the dark theme</caption>
+      <image type="source" width="1268" height="797">https://raw.githubusercontent.com/WobbbleFoot/LMTE/v0.1.0/docs/screenshots/dark-tasks-callouts.png</image>
+    </screenshot>
+  </screenshots>
+
   <releases>
+    <!-- PLACEHOLDER date: set it to the day v0.1.0 is tagged. -->
     <release version="0.1.0" date="2026-12-17">
+      <url type="details">https://github.com/WobbbleFoot/LMTE/releases/tag/v0.1.0</url>
       <description>
-        <p>First version.</p>
+        <p>First release.</p>
+        <ul>
+          <li>Markdown files open formatted and are edited in place</li>
+          <li>Syntax view shows the exact text of the file</li>
+          <li>Tabs and unsaved text come back after a restart</li>
+          <li>Saving keeps encoding, line endings and everything you did not change</li>
+        </ul>
       </description>
     </release>
   </releases>

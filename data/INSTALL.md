@@ -1,6 +1,7 @@
 # Installing LMTE from source (no Makefile)
 
-Draft for the README. Paths follow the standard layout in the design doc:
+The README's "Installing" section also covers the Arch Linux package and the
+Flatpak ([packaging/](../packaging/)). Paths follow the standard layout:
 `bin/lmte`, `share/applications/`, `share/metainfo/`, `share/icons/hicolor/`,
 `share/lmte/fonts/`.
 
@@ -33,11 +34,11 @@ gtk-update-icon-cache -qtf "$PREFIX/share/icons/hicolor" 2>/dev/null || true
 
 `~/.local/bin` must be on `PATH` for the desktop file's `Exec=lmte %F`.
 
-For a system-wide install use `PREFIX=/usr/local` with `sudo`, or let a package
-(PKGBUILD, Flatpak) do the same steps with its own prefix. LMTE looks for
-bundled fonts in `<prefix>/share/lmte/fonts`, found from the binary's location
-(`<prefix>/bin/lmte`), and in `data/fonts` of the source tree for development
-builds; without them it uses the system fonts.
+For a system-wide install use `PREFIX=/usr/local` with `sudo`. The PKGBUILD and
+the Flatpak manifest in `packaging/` do the same steps with their own prefix.
+LMTE looks for bundled fonts in `<prefix>/share/lmte/fonts`, found from the
+binary's location (`<prefix>/bin/lmte`), and in `data/fonts` of the source tree
+for development builds; without them it uses the system fonts.
 
 ## Uninstall
 

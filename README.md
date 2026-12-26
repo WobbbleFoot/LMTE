@@ -146,6 +146,46 @@ The binary is `target/release/lmte`. Run it with `cargo run --release -- file.md
 
 ## Installing
 
+### Arch Linux package
+
+[packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) builds LMTE from the source of the v0.1.0 release, runs the
+tests that need no display and makes a package that pacman can upgrade and remove. In an empty folder with a copy
+of that file:
+
+```sh
+makepkg -si
+```
+
+`rust` and `rustup` both work as the compiler. The package is not in the AUR.
+
+### Flatpak
+
+[packaging/flatpak/](packaging/flatpak/) has the manifest, for any distribution with Flatpak. It uses the GNOME 51
+runtime. With the `flathub` remote set up for your user:
+
+```sh
+flatpak install --user flathub org.flatpak.Builder
+cd packaging/flatpak
+flatpak run org.flatpak.Builder --user --install --install-deps-from=flathub --force-clean \
+    build-dir io.github.wobbblefoot.LMTE.yml
+flatpak run io.github.wobbblefoot.LMTE notes.md
+```
+
+The Flatpak may read and write your files and `/tmp` (`--filesystem=host`), because relative links and reopened
+tabs need the real folder of a document. It has no network permission. What differs from a normal install:
+
+- "System" in Settings gives the light theme, also on a dark desktop. Choose Dark there.
+- The window buttons follow the desktop's button layout, so GNOME's default shows only Close.
+- Files the sandbox cannot see at their real path, such as those in `/var/tmp`, open and save, but their relative
+  links do not work and their tabs are not reopened after you log out.
+- Settings, open tabs and drafts are its own, in `~/.var/app/io.github.wobbblefoot.LMTE/`. Install either the
+  Flatpak or a normal build: whichever starts second hands its files to the one already running.
+
+After a change to `Cargo.lock`, run `./cargo-sources.py ../../Cargo.lock > cargo-sources.json` in that folder;
+`ci/run-local.sh` fails when the two do not match.
+
+### From a source build
+
 For one user, under `~/.local` (make sure `~/.local/bin` is on your `PATH`):
 
 ```sh

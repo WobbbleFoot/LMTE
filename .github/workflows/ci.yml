@@ -1,7 +1,7 @@
 # CI for LMTE: the same gate as ci/run-local.sh (cargo fmt --check, clippy
 # -D warnings, the tests, desktop-file-validate, appstreamcli validate
-# --no-net), on the Debian 13 floor (GTK 4.18, GtkSourceView 5.16, Pango
-# 1.56, GLib 2.84) and on current Arch Linux.
+# --no-net, the Flatpak crate list), on the Debian 13 floor (GTK 4.18,
+# GtkSourceView 5.16, Pango 1.56, GLib 2.84) and on current Arch Linux.
 #
 # The GTK tests need a display: they run under Xvfb on a private session
 # bus with the Cairo renderer (no GPU here). Dependencies are fetched once
@@ -35,10 +35,10 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config \
             libgtk-4-dev libgtksourceview-5-dev \
-            desktop-file-utils appstream libxml2-utils \
+            desktop-file-utils appstream libxml2-utils python3 \
             xvfb xauth dbus dbus-x11 \
             fonts-noto-core fonts-noto-mono adwaita-icon-theme
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Rust ${{ env.RUST_VERSION }} from rustup
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
@@ -50,7 +50,7 @@ jobs:
           rustc --version
           cargo --version
           pkg-config --modversion gtk4 gtksourceview-5 pango glib-2.0
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -71,16 +71,16 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel git rust gtk4 gtksourceview5 \
-            desktop-file-utils appstream libxml2 \
+            desktop-file-utils appstream libxml2 python \
             xorg-server-xvfb xorg-xauth dbus \
             noto-fonts adwaita-icon-theme
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Versions
         run: |
           rustc --version
           cargo --version
           pkg-config --modversion gtk4 gtksourceview-5 pango glib-2.0
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
