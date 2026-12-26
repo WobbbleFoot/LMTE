@@ -26,7 +26,7 @@
       <li>Keeps each file's encoding, line endings and final newline</li>
       <li>Safe saving through a temporary file, so a crash never leaves half a file</li>
       <li>Reopens your tabs and unsaved text after a restart</li>
-      <li>Links open only on Ctrl+click, and only for web and mail addresses</li>
+      <li>Links never open on a plain click, and only web, mail and local Markdown or text file links open</li>
       <li>No network access, no telemetry and no update checks</li>
     </ul>
   </description>
@@ -77,8 +77,7 @@
   </screenshots>
 
   <releases>
-    <!-- PLACEHOLDER date: set it to the day v0.1.0 is tagged. -->
-    <release version="0.1.0" date="2026-12-17">
+    <release version="0.1.0" date="2026-12-26">
       <url type="details">https://github.com/WobbbleFoot/LMTE/releases/tag/v0.1.0</url>
       <description>
         <p>First release.</p>
