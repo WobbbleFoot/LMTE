@@ -241,6 +241,7 @@ struct Builder<'a> {
     in_code: u32,
     in_html: u32,
     in_link: u32,
+    in_cell: u32,
     /// Inside a container past the nesting cap: count of open Start events skipped.
     skip: usize,
     capped: Vec<(usize, usize)>,
@@ -321,6 +322,7 @@ impl<'a> Builder<'a> {
             in_code: 0,
             in_html: 0,
             in_link: 0,
+            in_cell: 0,
             skip: 0,
             capped: Vec::new(),
             gap_floor: 0,
@@ -704,7 +706,10 @@ impl<'a> Builder<'a> {
                 header: false,
                 cells: Vec::new(),
             },
-            Tag::TableCell => Frame::Cell { start: s, end: e },
+            Tag::TableCell => {
+                self.in_cell += 1;
+                Frame::Cell { start: s, end: e }
+            }
             Tag::Emphasis => {
                 self.emphasis(s, e, 1, Role::Emphasis);
                 Frame::Other
@@ -840,6 +845,7 @@ impl<'a> Builder<'a> {
                 cells,
             } => self.row_end(start, header, cells),
             Frame::Cell { start, end } => {
+                self.in_cell -= 1;
                 if let Some(Frame::Row { cells, .. }) = self.stack.last_mut() {
                     cells.push((start, end));
                 }
@@ -1638,6 +1644,14 @@ impl<'a> Builder<'a> {
         self.hidden(s, s + n, g);
         self.hidden(e - n, e, g);
         self.push(s + n, e - n, Role::InlineCode, None);
+        // GFM drops the backslash of `\|` in a table cell, in code as elsewhere.
+        if self.in_cell > 0 {
+            for i in s + n..e - n {
+                if self.at(i) == b'\\' && self.at(i + 1) == b'|' {
+                    self.hidden(i, i + 1, g);
+                }
+            }
+        }
     }
 
     fn text(&mut self, s: usize, e: usize) {

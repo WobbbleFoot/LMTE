@@ -1031,6 +1031,45 @@ fn rules_after_frontmatter() {
     );
 }
 
+/// `\|` in a table cell is a pipe: its backslash is hidden, inside code too.
+/// Outside a table, code shows its backslashes.
+#[test]
+fn escaped_pipe_in_table_code() {
+    golden(
+        "| a |\n|---|\n| `x \\| y` \\| z |\n\n`p \\| q`\n",
+        r###"
+        Transparent 0..1 g0 "|"
+        TableRow 0..30 "| a |\n|---|\n| `x \\| y` \\| z |\n"
+        TableHeader 2..3 "a"
+        Transparent 4..5 g0 "|"
+        Transparent 6..11 g1 "|---|"
+        Transparent 12..13 g2 "|"
+        Hidden 14..15 g3 "`"
+        InlineCode 15..21 "x \\| y"
+        Hidden 17..18 g3 "\\"
+        Hidden 21..22 g3 "`"
+        Hidden 23..24 g4 "\\"
+        Transparent 28..29 g2 "|"
+        Hidden 31..32 g5 "`"
+        InlineCode 32..38 "p \\| q"
+        Hidden 38..39 g5 "`"
+        group g0 0..5
+        group g1 6..11
+        group g2 12..29
+        group g3 14..22
+        group g4 23..25
+        group g5 31..39
+        deco TableGrid(#0) 0..30
+        table 0..30 [None]
+        row header 0..6 cells [2..3] pipes [0 4]
+        row delim 6..12 cells [7..10] pipes [6 10]
+        row body 12..30 cells [14..27] pipes [12 28]
+        block 0..30
+        block 31..40
+        "###,
+    );
+}
+
 /// Table rows inside a list item.
 #[test]
 fn table_inside_list_item() {
