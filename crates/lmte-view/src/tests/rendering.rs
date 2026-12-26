@@ -296,11 +296,7 @@ fn copy_puts_raw_markdown_on_the_clipboard() {
         let e = f.offset_of(" and `code`");
         b.select_range(&b.iter_at_offset(s as i32), &b.iter_at_offset(e as i32));
         let clip = f.view.clipboard();
-        b.copy_clipboard(&clip);
-        let got = glib::MainContext::default()
-            .block_on(clip.read_text_future())
-            .expect("clipboard read")
-            .map(|g| g.to_string());
+        let got = copy_and_read(&clip, || b.copy_clipboard(&clip));
         assert_eq!(
             got.as_deref(),
             Some("**bold** and [a link](https://example.com/x)")

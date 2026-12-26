@@ -361,6 +361,23 @@ pub(crate) fn spin_for(d: Duration) {
     }
 }
 
+/// Runs `copy` and reads the clipboard back as text. A headless compositor
+/// without a keyboard may take the selection back at any moment, which the read
+/// reports as "no compatible format"; only then is it copied again.
+pub(crate) fn copy_and_read(clip: &gtk::gdk::Clipboard, copy: impl Fn()) -> Option<String> {
+    let mut last = None;
+    for _ in 0..20 {
+        copy();
+        match glib::MainContext::default().block_on(clip.read_text_future()) {
+            Ok(text) => return text.map(|t| t.to_string()),
+            Err(e) if e.matches(gtk::gio::IOErrorEnum::NotSupported) => last = Some(e),
+            Err(e) => panic!("clipboard read: {e}"),
+        }
+        spin_for(Duration::from_millis(20));
+    }
+    panic!("clipboard read: {last:?}");
+}
+
 pub(crate) fn wait_idle(v: &MarkdownView, limit: Duration) {
     let c = glib::MainContext::default();
     let end = Instant::now() + limit;
