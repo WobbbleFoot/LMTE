@@ -248,3 +248,35 @@ fn text_between_rules_can_change_but_frontmatter_cannot() {
         "---\nk: v\n---\n---\n# ü‸\n\n---\n"
     );
 }
+
+/// Text that would start a block without its `#` gets a backslash.
+#[test]
+fn heading_text_stays_text() {
+    for (heading, want) in [
+        ("## 1. Overview‸", "1\\. Overview‸"),
+        ("## 12) x‸", "12\\) x‸"),
+        ("### - x‸", "\\- x‸"),
+        ("# + x‸", "\\+ x‸"),
+        ("# * x‸", "\\* x‸"),
+        ("# -‸", "\\-‸"),
+        ("# > x‸", "\\> x‸"),
+        ("# # x‸", "\\# x‸"),
+        ("# --- #‸", "\\---‸"),
+        ("# * * *‸", "\\* * *‸"),
+        ("# ===‸", "\\===‸"),
+        ("# ~~~ x‸", "\\~~~ x‸"),
+        ("# ```rust‸", "\\```rust‸"),
+        // Nothing to escape.
+        ("# 1.5 x‸", "1.5 x‸"),
+        ("# 1234567890. x‸", "1234567890. x‸"),
+        ("# -5 x‸", "-5 x‸"),
+        ("# #tag‸", "#tag‸"),
+        ("# --x‸", "--x‸"),
+        ("# = x‸", "= x‸"),
+    ] {
+        assert_eq!(h(0, heading), want, "{heading:?}");
+        let quoted = format!("> {heading}");
+        let want = format!("> {want}");
+        assert_eq!(h(0, &quoted), want, "{quoted:?}");
+    }
+}

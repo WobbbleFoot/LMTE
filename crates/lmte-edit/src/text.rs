@@ -72,9 +72,9 @@ impl CharIndex {
 
 /// One pending edit in byte offsets of the original text.
 #[derive(Clone, Debug)]
-struct Edit {
-    range: Range<usize>,
-    text: String,
+pub(crate) struct Edit {
+    pub range: Range<usize>,
+    pub text: String,
     seq: usize,
 }
 
@@ -126,7 +126,7 @@ impl Edits {
 
     /// Edits sorted by start (insertions first, then by insertion order), with
     /// overlapping deletions merged.
-    fn normalized(&self) -> Vec<Edit> {
+    pub(crate) fn normalized(&self) -> Vec<Edit> {
         let mut v = self.list.clone();
         v.sort_by_key(|e| (e.range.start, !e.range.is_empty(), e.seq));
         let mut out: Vec<Edit> = Vec::with_capacity(v.len());
